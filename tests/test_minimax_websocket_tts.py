@@ -350,19 +350,6 @@ async def test_a_failed_task_ends_every_reply_and_an_empty_balance_disables_the_
     assert not tts.is_usable
 
 
-@pytest.mark.asyncio
-async def test_a_reply_whose_text_cannot_be_sent_is_ended(tts):
-    async def closed(_raw):
-        raise ConnectionError("socket closed")
-
-    tts._websocket.send = closed
-    frames = [frame async for frame in tts.run_tts("Uno. ", "A")]
-
-    assert [type(f) for f in frames] == [ErrorFrame]
-    assert tts.stopped == ["A"]
-    assert not tts._syntheses
-
-
 class _FakeStream(_FakeSocket):
     def __init__(self, messages: list[dict]):
         super().__init__()
@@ -988,3 +975,71 @@ async def test_a_rate_limited_reply_is_spoken_on_a_new_session_end_to_end(monkey
         "Filippo.",
     ]
     assert not [f for f in frames if isinstance(f, ErrorFrame)]
+
+
+async def _closed_send(_raw):
+    raise ConnectionError("socket closed")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("refusal", [RATE_LIMITED, {"status_code": 1004, "status_msg": "denied"}])
+async def test_send_failure_preserves_text_until_provider_refusal(retrying_tts, refusal):
+    tts = retrying_tts
+    await _say(tts, "First.", "A", flush=False)
+    tts._websocket.send = _closed_send
+    frames = [frame async for frame in tts.run_tts("Second.", "A")]
+    await tts.flush_audio("A")
+    assert frames == [None] and tts.stopped == []
+
+    await _feed(tts, _failed(refusal))
+    if refusal == RATE_LIMITED:
+        assert [m.get("text") for m in tts._websocket.sent] == ["First.", "Second.", None]
+        assert tts.stopped == [] and tts.errors == []
+    else:
+        assert tts.stopped == ["A"] and not tts.sessions
+        assert len(tts.errors) == 1 and "1004" in tts.errors[0].error
+
+
+@pytest.mark.asyncio
+async def test_replay_write_failure_recovers_every_queued_reply(retrying_tts, monkeypatch):
+    tts = retrying_tts
+    tts._websocket = _FakeStream([_failed()])
+    await _say(tts, "First.", "A")
+    await _say(tts, "Second.", "B")
+    broken = _FakeStream([])
+    broken.send = _closed_send
+    recovered = _FakeStream(
+        [_audio("a", 4), _event("task_flushed"), _audio("b", 6), _event("task_flushed")]
+    )
+    sessions = iter([broken, recovered])
+
+    async def open_session():
+        return next(sessions)
+
+    monkeypatch.setattr(tts, "_open_session", open_session)
+    await asyncio.wait_for(tts._receive_messages(), timeout=2)
+
+    assert [m.get("text") for m in recovered.sent] == ["First.", None, "Second.", None]
+    assert tts.audio == [("A", 4), ("B", 6)]
+    assert tts.stopped == ["A", "B"] and tts.errors == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("handshake_refused", [False, True])
+async def test_overlapping_replies_have_independent_retry_budgets(retrying_tts, handshake_refused):
+    tts = retrying_tts
+    await _say(tts, "First.", "A")
+    await _feed(tts, _failed())
+    await _say(tts, "Second.", "B")
+    if handshake_refused:
+        error = ErrorFrame(RATE_LIMITED_ERROR, category=ErrorCategory.RATE_LIMIT)
+        tts.refusals.append(_SessionRejected(error, 1002))
+    await _feed(tts, _failed())
+    if not handshake_refused:
+        await _feed(tts, _failed())
+
+    assert tts.stopped == ["A"]
+    assert [e.error for e in tts.errors] == [f"{RATE_LIMITED_ERROR}; reply lost after 3 attempts"]
+    assert [m.get("text") for m in tts._websocket.sent] == ["Second.", None]
+    await _feed(tts, _audio("b", 4), _event("task_flushed"))
+    assert tts.audio == [("B", 4)] and tts.stopped == ["A", "B"]

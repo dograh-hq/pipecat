@@ -1099,6 +1099,7 @@ class MiniMaxTTSService(WebsocketTTSService):
         return language_to_minimax_language(language)
 
     def _reset_stream_state(self):
+        self._send_error: ErrorFrame | None = None
         # Contexts whose audio may still arrive, in the order their text was sent.
         self._syntheses: deque[_Synthesis] = deque()
         # One entry per task_flush awaiting its task_flushed, in send order.
@@ -1314,11 +1315,29 @@ class MiniMaxTTSService(WebsocketTTSService):
             await self._connect()
         return changed
 
+    async def _send_event(self, event: dict) -> bool:
+        """Leave queued work with the receiver if a write races the session closing."""
+        if self._send_error is not None:
+            return False
+        websocket = self._get_websocket()
+        try:
+            await websocket.send(json.dumps(event))
+        except (ConnectionClosed, OSError) as exc:
+            # Drain buffered audio and task_failed before deciding what can be replayed.
+            self._send_error = ErrorFrame(
+                error=f"MiniMax TTS send failed: {exc}",
+                exception=exc,
+                category=ErrorCategory.CONNECTIVITY,
+            )
+            await websocket.close()
+            return False
+        return True
+
     async def _send_flush(self, synthesis: _Synthesis):
         # Recorded first: a session failing while this is sent can then send it again.
         synthesis.flushed = True
         self._flushes.append(synthesis)
-        await self._get_websocket().send(json.dumps({"event": "task_flush"}))
+        await self._send_event({"event": "task_flush"})
 
     async def flush_audio(self, context_id: str | None = None):
         """End a reply: MiniMax synthesizes its unpunctuated tail and acknowledges with task_flushed.
@@ -1546,38 +1565,39 @@ class MiniMaxTTSService(WebsocketTTSService):
             # The session was replaced before this arrived; its replies went with it.
             await self.push_error_frame(error)
             return
+        await self._handle_session_failure(error)
+
+    async def _handle_session_failure(self, error: ErrorFrame):
         # MiniMax closes the session after this. Each reply it was serving (once:
         # a flushed reply sits in both queues) is sent again on a new session or ended.
         pending = {id(s): s for s in [*self._syntheses, *self._flushes] if not s.stale}
         retry = [s for s in pending.values() if self._can_retry(s, error)]
         lost = [s for s in pending.values() if s not in retry]
         await self._sentence_event(self._abandon_remote())
+        self._reset_stream_state()
+        self._retrying = retry
         for synthesis in lost:
             await self._finish(synthesis.context_id)
-        self._reset_stream_state()
-        if lost or not retry:
-            attempts = max((s.attempts for s in lost), default=1)
-            await self.push_error_frame(_lost_error(error, attempts))
+            await self.push_error_frame(_lost_error(error, synthesis.attempts))
+        if not pending:
+            await self.push_error_frame(error)
         if retry:
             # Time to first audio keeps running: it includes the retry the caller waits for.
-            await self._retry(retry, error)
+            await self._retry(error)
         else:
             await self.stop_all_metrics()
 
-    async def _retry(self, syntheses: list[_Synthesis], error: ErrorFrame):
+    async def _retry(self, error: ErrorFrame):
         """Send replies a failed session refused on a new session, after a backoff.
 
         Called holding the send lock, so run_tts and flush_audio neither send on
         the failed session nor open one of their own meanwhile. Runs on the
         receive task, which reads the new session once this returns.
         """
-        self._retrying = list(syntheses)
         keepalive = self.create_task(self._keep_retrying_contexts_alive())
-        attempt = max(s.attempts for s in syntheses)
-        websocket = None
         try:
-            while websocket is None:
-                attempt += 1
+            while self._retrying:
+                attempt = max(s.attempts for s in self._retrying) + 1
                 delay = _RETRY_BASE_DELAY_S * 2 ** (attempt - 2) + random.uniform(
                     0, _RETRY_JITTER_S
                 )
@@ -1590,6 +1610,8 @@ class MiniMaxTTSService(WebsocketTTSService):
                     delay,
                 )
                 await asyncio.sleep(delay)
+                for synthesis in self._retrying:
+                    synthesis.attempts += 1
                 try:
                     websocket = await self._open_session()
                 except _SessionRejected as e:
@@ -1602,24 +1624,23 @@ class MiniMaxTTSService(WebsocketTTSService):
                         exception=e,
                         category=ErrorCategory.CONNECTIVITY,
                     )
-                if websocket is None and (
-                    attempt >= _MAX_ATTEMPTS
-                    or error.category not in _RETRYABLE_CATEGORIES
-                    or not self.is_usable
-                ):
+                else:
+                    self._websocket = websocket
                     for synthesis in self._retrying:
-                        if not synthesis.stale:
-                            await self._finish(synthesis.context_id)
-                    await self.stop_all_metrics()
-                    await self.push_error_frame(_lost_error(error, attempt))
+                        await self._resend(synthesis)
                     return
 
-            # Replacing the session aborts the failed one, if MiniMax left it open.
-            self._websocket = websocket
-            logger.info(f"{self}: MiniMax TTS session reopened on attempt {attempt}")
-            for synthesis in self._retrying:
-                synthesis.attempts = attempt
-                await self._resend(synthesis)
+                remaining = []
+                for synthesis in self._retrying:
+                    if synthesis.stale:
+                        continue
+                    if self._can_retry(synthesis, error):
+                        remaining.append(synthesis)
+                    else:
+                        await self._finish(synthesis.context_id)
+                        await self.push_error_frame(_lost_error(error, synthesis.attempts))
+                self._retrying = remaining
+            await self.stop_all_metrics()
         finally:
             self._retrying = []
             await self.cancel_task(keepalive)
@@ -1635,7 +1656,7 @@ class MiniMaxTTSService(WebsocketTTSService):
         for text in synthesis.texts:
             if synthesis.stale:
                 return
-            await self._get_websocket().send(json.dumps({"event": "task_continue", "text": text}))
+            await self._send_event({"event": "task_continue", "text": text})
         if synthesis.flushed and not synthesis.stale:
             await self._send_flush(synthesis)
 
@@ -1752,6 +1773,7 @@ class MiniMaxTTSService(WebsocketTTSService):
     async def _receive_messages(self):
         while True:
             websocket = self._receiving_from = self._get_websocket()
+            closed = None
             try:
                 async for raw in websocket:
                     try:
@@ -1766,11 +1788,17 @@ class MiniMaxTTSService(WebsocketTTSService):
                         logger.error(f"{self}: error handling MiniMax event {message!r:.200}: {e}")
                     if self._websocket is not websocket:
                         break
-            except ConnectionClosed:
+            except ConnectionClosed as exc:
+                closed = exc
+            async with self._send_lock:
+                if self._websocket is websocket and self._send_error is not None:
+                    await self._handle_session_failure(self._send_error)
+                elif closed is not None and not self._replaced(websocket):
+                    self._receiving_from = None
+                    raise closed
                 if not self._replaced(websocket):
-                    raise
-            if not self._replaced(websocket):
-                return
+                    self._receiving_from = None
+                    return
             # A retry replaced the failed session; read the new one.
 
     def _replaced(self, websocket) -> bool:
@@ -1814,7 +1842,10 @@ class MiniMaxTTSService(WebsocketTTSService):
         return cached
 
     async def _send_text(self, synthesis: _Synthesis, text: str):
-        if not self._websocket or self._websocket.state is not State.OPEN:
+        draining = self._send_error is not None or (
+            self._receiving_from is self._websocket and self._syntheses
+        )
+        if not self._websocket or (self._websocket.state is not State.OPEN and not draining):
             await self._connect()
         if synthesis not in self._syntheses:
             # A reply that never flushed would run into this one on MiniMax's side.
@@ -1828,7 +1859,8 @@ class MiniMaxTTSService(WebsocketTTSService):
             synthesis.pending.append(sent)
         # Recorded first: a session failing while this is sent can then send it again.
         synthesis.texts.append(text)
-        await self._get_websocket().send(json.dumps({"event": "task_continue", "text": text}))
+        if not await self._send_event({"event": "task_continue", "text": text}):
+            return
         await self.start_tts_usage_metrics(text)
         if track:
             await self._reserve_capture(sent)
