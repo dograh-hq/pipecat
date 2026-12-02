@@ -31,10 +31,12 @@ from pipecat.frames.frames import (
 from pipecat.services.minimax.tts import (
     MiniMaxSentenceAudio,
     MiniMaxTTSService,
+    _SessionRejected,
     _speech_key,
     _subtitle_words,
 )
 from pipecat.tests.utils import run_test
+from pipecat.utils.errors import ErrorCategory
 
 OK = {"status_code": 0, "status_msg": "success"}
 
@@ -754,3 +756,235 @@ async def test_a_reply_captured_on_one_call_replays_on_the_next_end_to_end():
     words = ["Buongiorno,", "sono", "Filippo."]
     # The first call synthesizes and captures; the second replays the same audio and words.
     assert results == [(16000, words, 1, []), (16000, words, 0, [])]
+
+
+#
+# Retrying a reply MiniMax refused
+#
+
+RATE_LIMITED = {"status_code": 1002, "status_msg": "rate limit exceeded(RPM)"}
+RATE_LIMITED_ERROR = "MiniMax TTS error: 1002 rate limit exceeded(RPM) (trace_id=session)"
+
+
+def _failed(base_resp: dict = RATE_LIMITED) -> dict:
+    return _event("task_failed", base_resp=base_resp)
+
+
+@pytest.fixture
+def retrying_tts(tts, monkeypatch):
+    """A wired service whose new sessions are fake sockets, opened without a backoff."""
+    monkeypatch.setattr("pipecat.services.minimax.tts._RETRY_BASE_DELAY_S", 0)
+    monkeypatch.setattr("pipecat.services.minimax.tts._RETRY_JITTER_S", 0)
+    tts.sessions = []
+    tts.refusals = []
+
+    async def open_session():
+        if tts.refusals:
+            raise tts.refusals.pop(0)
+        tts.sessions.append(_FakeSocket())
+        return tts.sessions[-1]
+
+    async def cancel_task(task, timeout=None):
+        task.cancel()
+
+    monkeypatch.setattr(tts, "_open_session", open_session)
+    monkeypatch.setattr(tts, "create_task", lambda coro, name=None: asyncio.create_task(coro))
+    monkeypatch.setattr(tts, "cancel_task", cancel_task)
+    return tts
+
+
+@pytest.mark.asyncio
+async def test_a_rate_limited_reply_is_sent_again_on_a_new_session(retrying_tts):
+    tts = retrying_tts
+    await _say(tts, "Buongiorno. ", "A", flush=False)
+    await _say(tts, "Parlo con lei? ", "A")
+    failed = tts._websocket
+
+    await _feed(tts, _failed())
+
+    assert len(tts.sessions) == 1 and tts._websocket is tts.sessions[0]
+    assert [(m["event"], m.get("text")) for m in tts._websocket.sent] == [
+        ("task_continue", "Buongiorno. "),
+        ("task_continue", "Parlo con lei? "),
+        ("task_flush", None),
+    ]
+    assert len(failed.sent) == 3
+    assert tts.errors == [] and tts.stopped == []
+
+    await _feed(
+        tts, _event("sentence_start"), _audio("t1", 4), _final("t1"), _event("task_flushed")
+    )
+    assert tts.audio == [("A", 4)]
+    assert tts.stopped == ["A"]
+
+
+@pytest.mark.asyncio
+async def test_a_reply_refused_on_every_attempt_ends_saying_how_many_were_made(retrying_tts):
+    tts = retrying_tts
+    await _say(tts, "Uno. ", "A")
+
+    await _feed(tts, _failed(), _failed(), _failed())
+
+    assert len(tts.sessions) == 2
+    assert tts.stopped == ["A"]
+    assert [e.error for e in tts.errors] == [f"{RATE_LIMITED_ERROR}; reply lost after 3 attempts"]
+
+
+@pytest.mark.asyncio
+async def test_a_refused_session_counts_as_an_attempt(retrying_tts):
+    tts = retrying_tts
+    tts.refusals = [
+        _SessionRejected(ErrorFrame(RATE_LIMITED_ERROR, category=ErrorCategory.RATE_LIMIT), 1002)
+    ]
+    await _say(tts, "Uno. ", "A")
+
+    await _feed(tts, _failed())
+    assert len(tts.sessions) == 1
+    assert _sent_events(tts) == ["task_continue", "task_flush"]
+    assert tts.errors == []
+
+    # That was the third attempt, so the next refusal ends the reply.
+    await _feed(tts, _failed())
+    assert tts.stopped == ["A"]
+    assert [e.error for e in tts.errors] == [f"{RATE_LIMITED_ERROR}; reply lost after 3 attempts"]
+
+
+@pytest.mark.asyncio
+async def test_a_reply_whose_sessions_are_all_refused_ends(retrying_tts):
+    tts = retrying_tts
+    refused = ErrorFrame(RATE_LIMITED_ERROR, category=ErrorCategory.RATE_LIMIT)
+    tts.refusals = [_SessionRejected(refused, 1002), _SessionRejected(refused, 1002)]
+    await _say(tts, "Uno. ", "A")
+
+    await _feed(tts, _failed())
+
+    assert tts.sessions == []
+    assert tts.stopped == ["A"]
+    assert [e.error for e in tts.errors] == [f"{RATE_LIMITED_ERROR}; reply lost after 3 attempts"]
+
+
+@pytest.mark.asyncio
+async def test_a_reply_the_caller_has_started_hearing_is_not_sent_again(retrying_tts):
+    tts = retrying_tts
+    await _say(tts, "Uno. Due. ", "A")
+    await _feed(tts, _event("sentence_start"), _audio("t1", 4), _failed())
+
+    assert tts.sessions == []
+    assert tts.stopped == ["A"]
+    assert [e.error for e in tts.errors] == [RATE_LIMITED_ERROR]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "base_resp",
+    [
+        {"status_code": 1004, "status_msg": "not authorized"},
+        {"status_code": 1008, "status_msg": "insufficient balance"},
+        {"status_code": 2013, "status_msg": "invalid params"},
+    ],
+    ids=["1004", "1008", "2013"],
+)
+async def test_a_reply_refused_for_good_is_not_sent_again(retrying_tts, base_resp):
+    tts = retrying_tts
+    await _say(tts, "Uno. ", "A")
+
+    await _feed(tts, _failed(base_resp))
+
+    assert tts.sessions == []
+    assert tts.stopped == ["A"]
+    assert len(tts.errors) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_reply_interrupted_during_the_backoff_is_not_sent_again(retrying_tts, monkeypatch):
+    tts = retrying_tts
+    monkeypatch.setattr("pipecat.services.minimax.tts._RETRY_BASE_DELAY_S", 0.05)
+    await _say(tts, "Uno. ", "A")
+
+    failing = asyncio.create_task(_feed(tts, _failed()))
+    await asyncio.sleep(0.01)
+    await tts._cancel_outstanding()
+    await failing
+
+    # The session is still replaced, so the next reply has one to use.
+    assert len(tts.sessions) == 1 and tts._websocket is tts.sessions[0]
+    assert tts._websocket.sent == []
+    assert tts.errors == []
+
+
+@pytest.mark.asyncio
+async def test_text_sent_during_the_backoff_follows_the_text_sent_again(retrying_tts, monkeypatch):
+    tts = retrying_tts
+    monkeypatch.setattr("pipecat.services.minimax.tts._RETRY_BASE_DELAY_S", 0.05)
+    await _say(tts, "Uno. ", "A", flush=False)
+
+    failing = asyncio.create_task(_feed(tts, _failed()))
+    await asyncio.sleep(0.01)
+    await _say(tts, "Due. ", "A")
+    await failing
+
+    assert len(tts.sessions) == 1
+    assert [(m["event"], m.get("text")) for m in tts._websocket.sent] == [
+        ("task_continue", "Uno. "),
+        ("task_continue", "Due. "),
+        ("task_flush", None),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_only_replies_without_audio_are_sent_again(retrying_tts):
+    tts = retrying_tts
+    await _say(tts, "Uno. ", "A")
+    await _say(tts, "Due. ", "B")
+    await _feed(tts, _event("sentence_start"), _audio("t1", 4), _failed())
+
+    assert tts.stopped == ["A"]
+    assert [(m["event"], m.get("text")) for m in tts._websocket.sent] == [
+        ("task_continue", "Due. "),
+        ("task_flush", None),
+    ]
+    assert [e.error for e in tts.errors] == [RATE_LIMITED_ERROR]
+
+
+async def _rate_limited_once(websocket, sessions=[]):  # noqa: B006
+    """Refuse the first session's first text, as MiniMax does at its RPM limit; serve the rest."""
+    sessions.append(websocket)
+    if len(sessions) > 1:
+        await _fake_minimax(websocket)
+        return
+    await websocket.send(json.dumps(_event("connected_success")))
+    await websocket.recv()
+    await websocket.send(json.dumps(_event("task_started")))
+    await websocket.recv()
+    await websocket.send(json.dumps(_failed()))
+    await websocket.close()
+
+
+@pytest.mark.asyncio
+async def test_a_rate_limited_reply_is_spoken_on_a_new_session_end_to_end(monkeypatch):
+    monkeypatch.setattr("pipecat.services.minimax.tts._RETRY_BASE_DELAY_S", 0.01)
+    sessions = []
+
+    async def serve(websocket):
+        await _rate_limited_once(websocket, sessions)
+
+    async with websockets.serve(serve, "127.0.0.1", 0) as server:
+        tts = MiniMaxTTSService(
+            api_key="test-key",
+            url=f"ws://127.0.0.1:{server.sockets[0].getsockname()[1]}",
+            sample_rate=8000,
+            pause_frame_processing=False,
+        )
+        down, up = await run_test(
+            tts, frames_to_send=[TTSSpeakFrame(text="Buongiorno, sono Filippo.")]
+        )
+
+    frames = list(down) + list(up)
+    assert len(sessions) == 2
+    assert sum(len(f.audio) for f in frames if isinstance(f, TTSAudioRawFrame)) == 16000
+    assert [f.text for f in frames if isinstance(f, TTSTextFrame)] == [
+        "Buongiorno,",
+        "sono",
+        "Filippo.",
+    ]
+    assert not [f for f in frames if isinstance(f, ErrorFrame)]
