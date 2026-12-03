@@ -44,12 +44,52 @@ try:
         ListenV1CloseStream,
         ListenV1Finalize,
         ListenV1KeepAlive,
+        ListenV1Metadata,
         ListenV1Results,
     )
 except ModuleNotFoundError as e:
     logger.error(f"Exception: {e}")
     logger.error('In order to use Deepgram, you need to `uv add "pipecat-ai[deepgram]"`.')
     raise ImportError(f"Missing module: {e}") from e
+
+
+def _handshake_request_id(connection: Any) -> str | None:
+    """Return the ``dg-request-id`` header Deepgram sent on the WebSocket handshake.
+
+    The SDK connects with websockets' legacy client when it is installed, which
+    keeps the handshake headers on ``response_headers``, and with the current
+    client otherwise, which keeps them on ``response.headers``. Headers are read
+    through ``raw_items()`` because the mapping view raises on a repeated header.
+    Reading them never fails the connection: anything unexpected gives ``None``.
+    """
+    try:
+        websocket = getattr(connection, "_websocket", None)
+        headers = getattr(websocket, "response_headers", None)
+        if headers is None:
+            headers = getattr(getattr(websocket, "response", None), "headers", None)
+        if headers is None:
+            return None
+        for name, value in headers.raw_items():
+            if isinstance(name, str) and name.lower() == "dg-request-id" and value:
+                return str(value)
+    except Exception:
+        return None
+    return None
+
+
+def _close_details(connection: Any) -> tuple[int | None, str | None]:
+    """Return the WebSocket close code and reason of a stream that has ended.
+
+    Both are ``None`` while the connection isn't closed yet. A connection that
+    dropped without a close frame reports 1006 (abnormal closure).
+    """
+    websocket = getattr(connection, "_websocket", None)
+    code = getattr(websocket, "close_code", None)
+    reason = getattr(websocket, "close_reason", None)
+    return (
+        code if isinstance(code, int) else None,
+        reason if isinstance(reason, str) and reason else None,
+    )
 
 
 @deprecated(
@@ -502,6 +542,11 @@ class DeepgramSTTService(STTService):
         self._connection = None
         self._connection_task = None
 
+        # Deepgram's ID for the current stream, which Deepgram asks for when
+        # looking into a stream: read from the handshake's ``dg-request-id``
+        # header, or failing that from the first message carrying metadata.
+        self._request_id: str | None = None
+
         # Set once connecting has resolved, whether it connected or gave up, so
         # that setting the service up doesn't outlast the attempt it started.
         self._connection_settled = asyncio.Event()
@@ -519,6 +564,10 @@ class DeepgramSTTService(STTService):
             True, as Deepgram service supports metrics generation.
         """
         return True
+
+    def _stream_tag(self) -> str:
+        """Identify the current Deepgram stream in a log line."""
+        return f"request_id={self._request_id!r}"
 
     async def _do_reconnect(self):
         """Disconnect and reconnect to Deepgram.
@@ -601,7 +650,10 @@ class DeepgramSTTService(STTService):
             try:
                 await self._connection.send_media(audio)
             except Exception as e:
-                logger.warning(f"{self}: send_media failed, connection will reconnect: {e}")
+                logger.warning(
+                    f"{self}: send_media failed, connection will reconnect "
+                    f"({self._stream_tag()}): {e}"
+                )
                 self._connection = None
         yield None
 
@@ -706,20 +758,35 @@ class DeepgramSTTService(STTService):
                 connect_kwargs = self._build_connect_kwargs()
                 keepalive_task = None
                 connected_at = None
+                self._request_id = None
                 try:
                     async with self._client.listen.v1.connect(**connect_kwargs) as connection:
                         connected_at = time.monotonic()
+                        self._request_id = _handshake_request_id(connection)
                         self._connection = connection
                         self._connection_settled.set()
                         connection.on(EventType.MESSAGE, self._on_message)
                         connection.on(EventType.ERROR, self._on_error)
 
-                        logger.debug(f"{self}: Websocket connection initialized")
+                        logger.info(f"{self}: Connected to Deepgram ({self._stream_tag()})")
 
                         keepalive_task = self.create_task(
                             self._keepalive_handler(), f"{self}::keepalive"
                         )
                         await connection.start_listening()
+
+                        # start_listening() returns however the stream ended:
+                        # a clean close from Deepgram ends it silently, and an
+                        # error has already been reported by _on_error. Log the
+                        # close code either way, since it's what Deepgram asks
+                        # for alongside the request ID when a stream drops.
+                        close_code, close_reason = _close_details(connection)
+                        level = "INFO" if close_code == 1000 else "WARNING"
+                        logger.log(
+                            level,
+                            f"{self}: Deepgram stream closed ({self._stream_tag()}, "
+                            f"close_code={close_code}, close_reason={close_reason!r})",
+                        )
                 except ApiError as e:
                     if e.status_code is not None and 400 <= e.status_code < 500:
                         msg = f"Deepgram rejected the connection (status {e.status_code}): {e}"
@@ -727,10 +794,14 @@ class DeepgramSTTService(STTService):
                             error_msg=msg, exception=e, force_treat_as_permanent=True
                         )
                         return
-                    logger.warning(f"{self}: Connection lost, will retry: {e}")
+                    logger.warning(
+                        f"{self}: Connection lost, will retry ({self._stream_tag()}): {e}"
+                    )
                     await self.push_error(error_msg=f"connection error: {e}", exception=e)
                 except Exception as e:
-                    logger.warning(f"{self}: Connection lost, will retry: {e}")
+                    logger.warning(
+                        f"{self}: Connection lost, will retry ({self._stream_tag()}): {e}"
+                    )
                     await self.push_error(error_msg=f"connection error: {e}", exception=e)
                 finally:
                     self._connection = None
@@ -768,10 +839,10 @@ class DeepgramSTTService(STTService):
                     await self._connection.send_keep_alive(ListenV1KeepAlive(type="KeepAlive"))
                     logger.trace(f"{self}: Sent keepalive")
                 except Exception as e:
-                    logger.warning(f"{self}: Keepalive failed: {e}")
+                    logger.warning(f"{self}: Keepalive failed ({self._stream_tag()}): {e}")
 
     async def _on_error(self, error):
-        logger.warning(f"{self} connection error, will retry: {error}")
+        logger.warning(f"{self} connection error, will retry ({self._stream_tag()}): {error}")
         await self.push_error(error_msg=f"{error}")
         await self.stop_all_metrics()
         # Reconnection is handled automatically by the retry loop in
@@ -785,6 +856,13 @@ class DeepgramSTTService(STTService):
         pass
 
     async def _on_message(self, message):
+        if self._request_id is None:
+            request_id = getattr(getattr(message, "metadata", None), "request_id", None)
+            if request_id is None and isinstance(message, ListenV1Metadata):
+                request_id = message.request_id
+            if isinstance(request_id, str) and request_id:
+                self._request_id = request_id
+                logger.info(f"{self}: Deepgram stream {self._stream_tag()}")
         if isinstance(message, ListenV1Results):
             if not message.channel or len(message.channel.alternatives) == 0:
                 return
