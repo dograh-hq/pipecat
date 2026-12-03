@@ -1043,3 +1043,23 @@ async def test_overlapping_replies_have_independent_retry_budgets(retrying_tts, 
     assert [m.get("text") for m in tts._websocket.sent] == ["Second.", None]
     await _feed(tts, _audio("b", 4), _event("task_flushed"))
     assert tts.audio == [("B", 4)] and tts.stopped == ["A", "B"]
+
+
+@pytest.mark.asyncio
+async def test_usage_counts_each_text_on_its_first_successful_write(retrying_tts, monkeypatch):
+    tts = retrying_tts
+    usage = []
+
+    async def record_usage(text):
+        usage.append(text)
+
+    monkeypatch.setattr(tts, "start_tts_usage_metrics", record_usage)
+    await _say(tts, "First.", "A", flush=False)
+    tts._websocket.send = _closed_send
+    await _say(tts, "First.", "A")
+    assert usage == ["First."]
+
+    await _feed(tts, _failed())
+    assert usage == ["First.", "First."]
+    await _feed(tts, _failed())
+    assert usage == ["First.", "First."]

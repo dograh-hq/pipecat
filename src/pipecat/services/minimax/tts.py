@@ -924,6 +924,8 @@ class _Synthesis:
     context_id: str
     # Every text sent to MiniMax for it, so a failed session can be asked again.
     texts: list[str] = field(default_factory=list)
+    # Usage is recorded once for the successfully written prefix, across sessions.
+    metered_text_count: int = 0
     # Sessions it has been sent on.
     attempts: int = 1
     audio_bytes: int = 0
@@ -1653,10 +1655,10 @@ class MiniMaxTTSService(WebsocketTTSService):
         synthesis.sentence = None
         synthesis.sentence_offset_secs = 0.0
         self._syntheses.append(synthesis)
-        for text in synthesis.texts:
+        for index in range(len(synthesis.texts)):
             if synthesis.stale:
                 return
-            await self._send_event({"event": "task_continue", "text": text})
+            await self._send_continue(synthesis, index)
         if synthesis.flushed and not synthesis.stale:
             await self._send_flush(synthesis)
 
@@ -1841,6 +1843,15 @@ class MiniMaxTTSService(WebsocketTTSService):
             return None
         return cached
 
+    async def _send_continue(self, synthesis: _Synthesis, index: int) -> bool:
+        text = synthesis.texts[index]
+        if not await self._send_event({"event": "task_continue", "text": text}):
+            return False
+        if index == synthesis.metered_text_count:
+            synthesis.metered_text_count += 1
+            await self.start_tts_usage_metrics(text)
+        return True
+
     async def _send_text(self, synthesis: _Synthesis, text: str):
         draining = self._send_error is not None or (
             self._receiving_from is self._websocket and self._syntheses
@@ -1859,9 +1870,8 @@ class MiniMaxTTSService(WebsocketTTSService):
             synthesis.pending.append(sent)
         # Recorded first: a session failing while this is sent can then send it again.
         synthesis.texts.append(text)
-        if not await self._send_event({"event": "task_continue", "text": text}):
+        if not await self._send_continue(synthesis, len(synthesis.texts) - 1):
             return
-        await self.start_tts_usage_metrics(text)
         if track:
             await self._reserve_capture(sent)
 
