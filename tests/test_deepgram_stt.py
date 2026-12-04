@@ -13,10 +13,16 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from deepgram.core import ApiError
+from deepgram.listen.v1.types import ListenV1Metadata
 from loguru import logger
+from websockets.datastructures import Headers
 
 from pipecat.frames.frames import TranscriptionSpeaker
-from pipecat.services.deepgram.stt import DeepgramSTTService, _derive_deepgram_urls
+from pipecat.services.deepgram.stt import (
+    DeepgramSTTService,
+    _derive_deepgram_urls,
+    _handshake_request_id,
+)
 from pipecat.utils.asyncio.task_manager import TaskManager
 from pipecat.utils.network import QuickFailureTracker
 from tests.frame_processor_helpers import frame_processor_setup
@@ -31,6 +37,7 @@ def _make_bare_service() -> DeepgramSTTService:
     service = DeepgramSTTService.__new__(DeepgramSTTService)
     service._name = "DeepgramSTTService"
     service._connection = None
+    service._request_id = None
     service._connection_settled = asyncio.Event()
     service._quick_failure_tracker = QuickFailureTracker()
     service._build_connect_kwargs = MagicMock(return_value={})
@@ -120,6 +127,7 @@ async def test_run_stt_send_media_exception_clears_connection():
     mock_connection = MagicMock()
     mock_connection.send_media = AsyncMock(side_effect=Exception("websocket closed"))
     service._connection = mock_connection
+    service._request_id = "req-send"
 
     sink = io.StringIO()
     handler_id = logger.add(sink, format="{message}")
@@ -129,6 +137,7 @@ async def test_run_stt_send_media_exception_clears_connection():
 
         assert service._connection is None
         assert "send_media failed" in sink.getvalue()
+        assert "request_id='req-send'" in sink.getvalue()
     finally:
         logger.remove(handler_id)
 
@@ -616,3 +625,157 @@ async def test_speaker_format_update_does_not_reconnect():
 
     assert "speaker_format" in changed
     service._request_reconnect.assert_not_awaited()
+
+
+def _closing_connect_cm(*, headers, close_code, close_reason=""):
+    """A connect whose stream ends on its own, the way a server close ends it."""
+
+    class _CM:
+        async def __aenter__(self):
+            connection = MagicMock()
+            connection._websocket = SimpleNamespace(
+                response_headers=headers, close_code=close_code, close_reason=close_reason
+            )
+            connection.start_listening = AsyncMock(return_value=None)
+            return connection
+
+        async def __aexit__(self, *args):
+            return False
+
+    return _CM()
+
+
+def _capture_logs():
+    sink = io.StringIO()
+    handler_id = logger.add(sink, format="{level} {message}", level="INFO")
+    return sink, handler_id
+
+
+def test_handshake_request_id_from_legacy_and_current_websockets_clients():
+    headers = Headers([("dg-request-id", "req-1"), ("Set-Cookie", "a=1"), ("Set-Cookie", "b=2")])
+    legacy = SimpleNamespace(_websocket=SimpleNamespace(response_headers=headers))
+    current = SimpleNamespace(_websocket=SimpleNamespace(response=SimpleNamespace(headers=headers)))
+
+    # A repeated header (two Set-Cookie) must not stop the ID being read.
+    assert _handshake_request_id(legacy) == "req-1"
+    assert _handshake_request_id(current) == "req-1"
+
+
+def test_handshake_request_id_is_none_when_missing_or_unreadable():
+    no_header = SimpleNamespace(_websocket=SimpleNamespace(response_headers=Headers()))
+    no_websocket = SimpleNamespace()
+
+    class _Broken:
+        @property
+        def response_headers(self):
+            raise RuntimeError("boom")
+
+    assert _handshake_request_id(no_header) is None
+    assert _handshake_request_id(no_websocket) is None
+    assert _handshake_request_id(SimpleNamespace(_websocket=_Broken())) is None
+
+
+async def _run_one_stream(service, cm):
+    """Run the connection handler over one stream, then stop it with a 4xx."""
+    mock_client = MagicMock()
+    mock_client.listen.v1.connect = MagicMock(
+        side_effect=[cm, _failing_connect_cm(ApiError(status_code=401, body="nope"))]
+    )
+    service._client = mock_client
+    await service._connection_handler()
+
+
+@pytest.mark.asyncio
+async def test_clean_server_close_logs_request_id_and_close_code(monkeypatch):
+    """A clean close from Deepgram logs the request ID and close code at INFO."""
+    monkeypatch.setattr("pipecat.services.deepgram.stt.exponential_backoff_time", lambda attempt: 0)
+    service = _make_bare_service()
+    sink, handler_id = _capture_logs()
+    try:
+        await _run_one_stream(
+            service,
+            _closing_connect_cm(headers=Headers([("dg-request-id", "req-ok")]), close_code=1000),
+        )
+    finally:
+        logger.remove(handler_id)
+
+    out = sink.getvalue()
+    assert "INFO DeepgramSTTService: Connected to Deepgram (request_id='req-ok')" in out
+    assert (
+        "INFO DeepgramSTTService: Deepgram stream closed "
+        "(request_id='req-ok', close_code=1000, close_reason=None)"
+    ) in out
+
+
+@pytest.mark.asyncio
+async def test_abnormal_close_is_a_warning_with_request_id_and_close_code(monkeypatch):
+    monkeypatch.setattr("pipecat.services.deepgram.stt.exponential_backoff_time", lambda attempt: 0)
+    service = _make_bare_service()
+    sink, handler_id = _capture_logs()
+    try:
+        await _run_one_stream(
+            service,
+            _closing_connect_cm(
+                headers=Headers([("dg-request-id", "req-drop")]),
+                close_code=1011,
+                close_reason="internal error",
+            ),
+        )
+    finally:
+        logger.remove(handler_id)
+
+    assert (
+        "WARNING DeepgramSTTService: Deepgram stream closed "
+        "(request_id='req-drop', close_code=1011, close_reason='internal error')"
+    ) in sink.getvalue()
+
+
+@pytest.mark.asyncio
+async def test_connection_lost_warning_carries_request_id(monkeypatch):
+    monkeypatch.setattr("pipecat.services.deepgram.stt.exponential_backoff_time", lambda attempt: 0)
+    service = _make_bare_service()
+
+    class _DroppingWithId:
+        async def __aenter__(self):
+            connection = MagicMock()
+            connection._websocket = SimpleNamespace(
+                response_headers=Headers([("dg-request-id", "req-lost")])
+            )
+            connection.start_listening = AsyncMock(side_effect=ConnectionError("gone"))
+            return connection
+
+        async def __aexit__(self, *args):
+            return False
+
+    sink, handler_id = _capture_logs()
+    try:
+        await _run_one_stream(service, _DroppingWithId())
+    finally:
+        logger.remove(handler_id)
+
+    assert "Connection lost, will retry (request_id='req-lost'): gone" in sink.getvalue()
+
+
+@pytest.mark.asyncio
+async def test_request_id_falls_back_to_the_first_message_metadata():
+    """Without the handshake header, the stream's ID comes from its metadata."""
+    service = _make_bare_service()
+    message = ListenV1Metadata(
+        type="Metadata",
+        transaction_key="deprecated",
+        request_id="req-meta",
+        sha256="x",
+        created="2026-12-03T00:00:00Z",
+        duration=0.0,
+        channels=1,
+    )
+    sink, handler_id = _capture_logs()
+    try:
+        await service._on_message(message)
+        # A later message must not replace or re-log the ID.
+        await service._on_message(message.model_copy(update={"request_id": "req-other"}))
+    finally:
+        logger.remove(handler_id)
+
+    assert service._request_id == "req-meta"
+    assert sink.getvalue().count("Deepgram stream request_id='req-meta'") == 1
