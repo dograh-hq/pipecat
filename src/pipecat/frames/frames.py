@@ -1876,9 +1876,11 @@ class FunctionCallsStartedFrame(SystemFrame):
 
     Parameters:
         function_calls: Sequence of function calls that will be executed.
+        group_id: Shared identifier when the batch triggers one follow-up inference.
     """
 
     function_calls: Sequence[FunctionCallFromLLM]
+    group_id: str | None = None
 
 
 @dataclass

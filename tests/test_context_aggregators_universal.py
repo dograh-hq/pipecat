@@ -2533,6 +2533,36 @@ class TestLLMAssistantAggregator(unittest.IsolatedAsyncioTestCase):
             expected_up_frames=[],
         )
 
+    async def test_result_waits_for_announced_sibling_before_progress(self):
+        context = LLMContext()
+        aggregator = LLMAssistantAggregator(context)
+        calls = [
+            FunctionCallFromLLM(
+                function_name=name, tool_call_id=name, arguments={}, context=context
+            )
+            for name in ("calculator", "transition")
+        ]
+        frames = [FunctionCallsStartedFrame(function_calls=calls, group_id="batch")]
+        for call in calls:
+            kwargs = dict(
+                function_name=call.function_name, tool_call_id=call.tool_call_id, arguments={}
+            )
+            frames.extend(
+                [
+                    FunctionCallInProgressFrame(
+                        **kwargs, cancel_on_interruption=True, group_id="batch"
+                    ),
+                    FunctionCallResultFrame(**kwargs, result="done"),
+                ]
+            )
+        await run_test(
+            aggregator,
+            frames_to_send=frames,
+            expected_down_frames=[],
+            expected_up_frames=[LLMContextFrame],
+        )
+        assert not aggregator.has_function_calls_in_progress
+
     async def test_function_call_cancel_run_llm_waits_for_group(self):
         """Inference runs once, on whichever call in the group settles last."""
         context = LLMContext()
