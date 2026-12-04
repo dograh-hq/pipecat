@@ -2252,14 +2252,16 @@ class LLMService(AIService, Generic[TAdapter]):
                         f"{self}: timed out waiting for user context aggregation "
                         "before node transition"
                     )
-        if user_visible_calls:
-            await self._call_event_handler("on_function_calls_started", user_visible_calls)
-            await self.broadcast_frame(FunctionCallsStartedFrame, function_calls=user_visible_calls)
-
         # When group_parallel_tools is True all calls share a group_id so the
         # aggregator triggers the LLM exactly once after the last one completes.
         # When False, group_id is None and each result triggers inference independently.
         group_id = str(uuid.uuid4()) if self._group_parallel_tools else None
+
+        if user_visible_calls:
+            await self._call_event_handler("on_function_calls_started", user_visible_calls)
+            await self.broadcast_frame(
+                FunctionCallsStartedFrame, function_calls=user_visible_calls, group_id=group_id
+            )
 
         runner_items = []
         for function_call in function_calls:

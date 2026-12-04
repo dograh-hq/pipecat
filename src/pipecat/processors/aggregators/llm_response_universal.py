@@ -1974,7 +1974,9 @@ class LLMAssistantAggregator(LLMContextAggregator):
         self._realtime_service_mode = _realtime_service_mode
         self._paired_user_aggregator = _paired_user_aggregator
 
-        self._function_calls_in_progress: dict[str, FunctionCallInProgressFrame | None] = {}
+        self._function_calls_in_progress: dict[
+            str, FunctionCallInProgressFrame | FunctionCallsStartedFrame
+        ] = {}
         self._function_calls_image_results: dict[str, UserImageRawFrame] = {}
         # Markers seen on LLMMarkerFrames: the only text stripped from
         # transcripts, whatever marker set the service is configured with.
@@ -2051,7 +2053,7 @@ class LLMAssistantAggregator(LLMContextAggregator):
         counts as synchronous.
         """
         return any(
-            frame is None or frame.cancel_on_interruption
+            isinstance(frame, FunctionCallsStartedFrame) or frame.cancel_on_interruption
             for frame in self._function_calls_in_progress.values()
         )
 
@@ -2369,7 +2371,7 @@ class LLMAssistantAggregator(LLMContextAggregator):
         function_names = [f"{f.function_name}:{f.tool_call_id}" for f in frame.function_calls]
         logger.debug(f"{self} FunctionCallsStartedFrame: {function_names}")
         for function_call in frame.function_calls:
-            self._function_calls_in_progress[function_call.tool_call_id] = None
+            self._function_calls_in_progress[function_call.tool_call_id] = frame
 
     async def _handle_function_call_in_progress(self, frame: FunctionCallInProgressFrame):
         logger.debug(
@@ -2418,7 +2420,7 @@ class LLMAssistantAggregator(LLMContextAggregator):
             return
 
         in_progress_frame = self._function_calls_in_progress[frame.tool_call_id]
-        if in_progress_frame is None:
+        if isinstance(in_progress_frame, FunctionCallsStartedFrame):
             # Started, but its in-progress frame hasn't arrived: there's nothing
             # yet to attach the result to.
             logger.warning(
@@ -2462,13 +2464,12 @@ class LLMAssistantAggregator(LLMContextAggregator):
                 # otherwise always execute as soon as we receive the result.
                 if group_id:
                     run_llm = not any(
-                        f is not None
-                        and f.group_id == group_id
+                        f.group_id == group_id
                         # We are now able to receive "updates", so the current
                         # frame can still be in the in progress list, and we need to
                         # ignore it.
-                        and f.tool_call_id != frame.tool_call_id
-                        for f in self._function_calls_in_progress.values()
+                        and tool_call_id != frame.tool_call_id
+                        for tool_call_id, f in self._function_calls_in_progress.items()
                     )
                 else:
                     run_llm = True
@@ -2571,19 +2572,22 @@ class LLMAssistantAggregator(LLMContextAggregator):
             f"{self} FunctionCallCancelFrame: [{frame.function_name}:{frame.tool_call_id}]"
         )
         function_call = self._function_calls_in_progress.get(frame.tool_call_id)
-        if not function_call:
+        if function_call is None:
             return
 
         # Update context with the function call cancellation. An async call is
         # settled with a developer message, the same channel its results use,
         # whether or not the conversation moved on, since the notice says the
         # call did not complete and asks for the user to be told.
-        if function_call.cancel_on_interruption:
-            self._update_function_call_result(frame.function_name, frame.tool_call_id, "CANCELLED")
-        else:
-            self._context.add_message(
-                async_tool_messages.build_cancelled_message(frame.tool_call_id)
-            )
+        if isinstance(function_call, FunctionCallInProgressFrame):
+            if function_call.cancel_on_interruption:
+                self._update_function_call_result(
+                    frame.function_name, frame.tool_call_id, "CANCELLED"
+                )
+            else:
+                self._context.add_message(
+                    async_tool_messages.build_cancelled_message(frame.tool_call_id)
+                )
 
         group_id = function_call.group_id
         del self._function_calls_in_progress[frame.tool_call_id]
@@ -2595,8 +2599,7 @@ class LLMAssistantAggregator(LLMContextAggregator):
         # whichever of them settles last runs inference, with this cancellation
         # already in the context.
         if group_id and any(
-            f is not None and f.group_id == group_id
-            for f in self._function_calls_in_progress.values()
+            f.group_id == group_id for f in self._function_calls_in_progress.values()
         ):
             return
 
