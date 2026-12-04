@@ -687,7 +687,7 @@ async def _run_one_stream(service, cm):
 
 @pytest.mark.asyncio
 async def test_clean_server_close_logs_request_id_and_close_code(monkeypatch):
-    """A clean close from Deepgram used to end the stream without a log line."""
+    """A clean close from Deepgram logs the request ID and close code at INFO."""
     monkeypatch.setattr("pipecat.services.deepgram.stt.exponential_backoff_time", lambda attempt: 0)
     service = _make_bare_service()
     sink, handler_id = _capture_logs()
