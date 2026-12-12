@@ -2077,17 +2077,16 @@ class GeminiLiveLLMService(LLMService[GeminiLiveLLMAdapter]):
 
         Initial connection, ``_inference_on_context_initialization=True``:
             Seed with ``turn_complete=True`` so the model generates a first
-            response to the trailing user turn. On Gemini 3.x we also send a
-            realtime-input nudge (the model won't actually run inference
-            without one).
+            response to the trailing user turn. Gemini 3.x and newer also require
+            a realtime input to start inference.
 
         Initial connection, ``_inference_on_context_initialization=False``:
             Seed with ``turn_complete=False`` (no response yet). On Gemini 2.5
             we set ``_needs_initial_turn_complete_message`` so the next
             ``user_stopped_speaking`` sends an explicit ``turn_complete=True``;
             otherwise 2.5 ignores the seeded history when the user's first
-            input is audio. Gemini 3.x merges seeded history and audio
-            cleanly and needs no workaround.
+            input is audio. Gemini 3.x and newer merge seeded history
+            with audio on the first user turn.
 
             Note: on Gemini 2.5 the first user utterance after this kind of
             seed still produces one "naive" response (context-ignoring) that
@@ -2097,7 +2096,7 @@ class GeminiLiveLLMService(LLMService[GeminiLiveLLMAdapter]):
             It's tolerable at the start of a conversation because the first
             utterance is usually a greeting.
 
-        Reconnect, Gemini 3.x:
+        Reconnect, Gemini 3.x and newer:
             Seed with ``turn_complete=False`` — no workaround needed, the
             next user utterance gets a single history-aware response.
 
@@ -2118,8 +2117,8 @@ class GeminiLiveLLMService(LLMService[GeminiLiveLLMAdapter]):
             Gemini 2.5's ``send_client_content`` requires the seed's final
             turn to be a user turn. When it isn't (e.g. on reconnect where
             the bot had finished speaking before the disconnect), we append
-            a blank user turn to satisfy the server. Gemini 3.x has no such
-            requirement.
+            a blank user turn to satisfy the server. Gemini 3.x and newer accept a seed
+            ending with either role.
 
         Args:
             for_reconnect: When True, we're re-seeding after a reconnect.
