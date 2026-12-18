@@ -230,7 +230,6 @@ class TestLLMSwitcherRegisterFunctionOptionPrecedence(unittest.IsolatedAsyncioTe
         for llm in self.members:
             self.assertTrue((await llm.registration("end_call")).is_node_transition)
 
-
     async def test_register_direct_function_decorator_values_used_when_no_explicit_args(self):
         # Regression: the switcher used to default cancel_on_interruption to True
         # and forward it as an explicit value, overriding the handler's @tool_options.

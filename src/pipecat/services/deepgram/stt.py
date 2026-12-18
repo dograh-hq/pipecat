@@ -464,6 +464,7 @@ class DeepgramSTTService(WebsocketSTTService):
         self._callback_method = callback_method
         self._tag = tag
         self._mip_opt_out = mip_opt_out
+        self._request_id: str | None = None
         self._receive_task = None
 
     def can_generate_metrics(self) -> bool:
@@ -519,7 +520,9 @@ class DeepgramSTTService(WebsocketSTTService):
             try:
                 await self._websocket.send(audio)
             except Exception as e:
-                logger.warning(f"{self}: send failed, connection will reconnect: {e}")
+                logger.warning(
+                    f"{self} request_id={self._request_id!r}: send failed, connection will reconnect: {e}"
+                )
         yield None
 
     async def process_frame(self, frame: Frame, direction: FrameDirection):
@@ -606,10 +609,13 @@ class DeepgramSTTService(WebsocketSTTService):
                 additional_headers={"Authorization": f"Token {self._api_key}"},
                 user_agent_header=USER_AGENT,
             )
-            request_id = None
+            self._request_id = None
             if self._websocket.response:
-                request_id = self._websocket.response.headers.get("dg-request-id")
-            logger.debug(f"{self}: Websocket connection initialized ({request_id=})")
+                ids = self._websocket.response.headers.get_all("dg-request-id")
+                self._request_id = ids[0] if ids else None
+            logger.info(
+                f"{self}: Websocket connection initialized (request_id={self._request_id!r})"
+            )
             await self._call_event_handler("on_connected")
         except Exception as e:
             self._websocket = None
@@ -640,18 +646,29 @@ class DeepgramSTTService(WebsocketSTTService):
         raise Exception("Websocket not connected")
 
     async def _receive_messages(self):
-        async for message in self._get_websocket():
-            if not isinstance(message, str):
-                continue
-            try:
-                data = json.loads(message)
-            except json.JSONDecodeError:
-                logger.warning(f"{self}: received non-JSON message: {message}")
-                continue
-            try:
-                await self._on_message(data)
-            except Exception as e:
-                await self.push_error(error_msg=f"Error handling message: {e}", exception=e)
+        ws = self._get_websocket()
+        try:
+            async for message in ws:
+                if not isinstance(message, str):
+                    continue
+                try:
+                    data = json.loads(message)
+                except json.JSONDecodeError:
+                    logger.warning(
+                        f"{self} request_id={self._request_id!r}: received non-JSON message"
+                    )
+                    continue
+                try:
+                    await self._on_message(data)
+                except Exception as e:
+                    await self.push_error(error_msg=f"Error handling message: {e}", exception=e)
+        finally:
+            code = getattr(ws, "close_code", None)
+            if code is not None:
+                log = logger.info if code == 1000 else logger.warning
+                log(
+                    f"{self} request_id={self._request_id!r}: stream closed {code=} reason={ws.close_reason!r}"
+                )
 
     async def _send_keepalive(self, silence: bytes):
         """Send Deepgram's KeepAlive message in place of silence, so it isn't billed."""
@@ -667,6 +684,13 @@ class DeepgramSTTService(WebsocketSTTService):
         pass
 
     async def _on_message(self, message: dict):
+        if not self._request_id:
+            request_id = (message.get("metadata") or {}).get("request_id") or message.get(
+                "request_id"
+            )
+            if request_id:
+                self._request_id = request_id
+                logger.info(f"{self}: Deepgram stream {request_id=}")
         if message.get("type") != "Results":
             return
         alternatives = (message.get("channel") or {}).get("alternatives") or []

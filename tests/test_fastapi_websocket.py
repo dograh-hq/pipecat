@@ -9,11 +9,12 @@
 import asyncio
 import contextlib
 import io
-from unittest.mock import AsyncMock
+import unittest
+from unittest.mock import AsyncMock, PropertyMock
 
 import pytest
 from loguru import logger
-from starlette.websockets import WebSocketDisconnect
+from starlette.websockets import WebSocketDisconnect, WebSocketState
 
 from pipecat.frames.frames import Frame, InputAudioRawFrame, OutputAudioRawFrame, TextFrame
 from pipecat.serializers.base_serializer import FrameSerializer

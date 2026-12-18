@@ -32,6 +32,7 @@ async def service(request):
     else:
         with patch.object(OpenAILLMService, "create_client"):
             llm = OpenAILLMService(api_key="test-key")
+            llm._client.close = AsyncMock()
     await llm.setup(
         FrameProcessorSetup(
             clock=SystemClock(),

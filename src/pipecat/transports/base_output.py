@@ -1057,7 +1057,9 @@ class BaseOutputTransport(FrameProcessor):
                 f"Bot{f' [{self._destination}]' if self._destination else ''} stopped speaking"
             )
 
-            await self._write_and_broadcast(BotStoppedSpeakingFrame, interrupted=interrupted, interruption_id=interruption_id)
+            await self._write_and_broadcast(
+                BotStoppedSpeakingFrame, interrupted=interrupted, interruption_id=interruption_id
+            )
 
         async def _bot_currently_speaking(self):
             """Handle bot speaking event."""

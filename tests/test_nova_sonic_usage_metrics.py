@@ -142,6 +142,8 @@ async def test_usage_event_reports_collapsed_delta():
     assert tokens.prompt_tokens == 3  # 0 speech + 3 text
     assert tokens.completion_tokens == 20  # 20 speech + 0 text
     assert tokens.total_tokens == 23
+    assert tokens.input_audio_tokens == 0
+    assert tokens.output_audio_tokens == 20
 
 
 @pytest.mark.asyncio
@@ -160,3 +162,12 @@ async def test_usage_event_with_missing_details_is_safe():
     usage = await _reported_usage([{"usageEvent": {}}, _usage_event(1, 2)])
 
     assert [(u.prompt_tokens, u.completion_tokens) for u in usage] == [(1, 2)]
+
+
+@pytest.mark.asyncio
+async def test_audio_counts_distinguish_unreported_and_zero():
+    event = _usage_event(3, 1)
+    del event["usageEvent"]["details"]["delta"]["input"]["speechTokens"]
+    (tokens,) = await _reported_usage([event])
+    assert tokens.input_audio_tokens is None
+    assert tokens.output_audio_tokens == 1

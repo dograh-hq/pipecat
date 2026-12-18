@@ -57,8 +57,8 @@ from pipecat.frames.frames import (
     VolumeGainFrame,
 )
 from pipecat.processors.frame_processor import FrameDirection, FrameProcessorSetup
-from pipecat.tests.utils import run_test
 from pipecat.tests.mock_transport import MockOutputTransport
+from pipecat.tests.utils import run_test
 from pipecat.transports.base_output import BaseOutputTransport
 from pipecat.transports.base_transport import TransportParams
 from pipecat.utils.asyncio.task_manager import TaskManager, TaskManagerParams

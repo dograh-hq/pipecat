@@ -2139,10 +2139,15 @@ class GeminiLiveLLMService(LLMService[GeminiLiveLLMAdapter]):
         assert self._context is not None
 
         adapter = self.get_llm_adapter()
-        messages = cast(
-            "list[Content | ContentDict]",
-            (await adapter.get_llm_invocation_params(self._context)).get("messages", []),
-        )
+        params = await adapter.get_llm_invocation_params(self._context)
+        messages = cast("list[Content | ContentDict]", params.get("messages", []))
+        # A system-only Dograh greeting needs a nudge, but an entirely empty
+        # Live context should just open the microphone and await the caller.
+        if self._uses_gemini_3_protocol and not (
+            messages or params.get("system_instruction") or self._base_system_instruction
+        ):
+            self._ready_for_realtime_input = True
+            return
 
         # On reconnect, Gemini 2.5 needs us to force an inference so the user
         # doesn't momentarily experience a "forgotten" assistant (see

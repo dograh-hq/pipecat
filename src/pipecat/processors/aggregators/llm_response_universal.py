@@ -2671,15 +2671,12 @@ class LLMAssistantAggregator(LLMContextAggregator):
         # settled with a developer message, the same channel its results use,
         # whether or not the conversation moved on, since the notice says the
         # call did not complete and asks for the user to be told.
-        if isinstance(function_call, FunctionCallInProgressFrame):
-            if function_call.cancel_on_interruption:
-                self._update_function_call_result(
-                    frame.function_name, frame.tool_call_id, "CANCELLED"
-                )
-            else:
-                self._context.add_message(
-                    async_tool_messages.build_cancelled_message(frame.tool_call_id)
-                )
+        if function_call.cancel_on_interruption:
+            self._update_function_call_result(frame.function_name, frame.tool_call_id, "CANCELLED")
+        else:
+            self._context.add_message(
+                async_tool_messages.build_cancelled_message(frame.tool_call_id)
+            )
 
         group_id = function_call.group_id
         del self._function_calls_in_progress[frame.tool_call_id]

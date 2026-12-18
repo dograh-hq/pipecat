@@ -133,7 +133,7 @@ class VonageFrameSerializer(FrameSerializer):
         ):
             self._hangup_attempted = True
             await self._hang_up_call()
-            return None
+            return []
         elif isinstance(frame, InterruptionFrame):
             await self._reset_audio_out()
             # Clear the audio buffer to stop playback immediately

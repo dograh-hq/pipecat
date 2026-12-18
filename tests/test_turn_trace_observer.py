@@ -121,7 +121,7 @@ class TestTurnTraceObserver(unittest.IsolatedAsyncioTestCase):
         return [s for s in self._exporter.get_finished_spans() if "turn.number" in s.attributes]
 
     def test_trace_url_can_be_retrieved_for_persistence(self):
-        _, _, trace_observer, _ = self._create_observers(conversation_id="persisted-call")
+        trace_observer, _ = self._create_observers(conversation_id="persisted-call")
         trace_observer.start_conversation_tracing("persisted-call")
         trace_id = trace_observer.get_trace_id()
         self.assertIsNotNone(trace_id)
@@ -474,7 +474,9 @@ class TestTurnTraceObserver(unittest.IsolatedAsyncioTestCase):
         for terminal_frame_type in (EndFrame, CancelFrame):
             with self.subTest(frame=terminal_frame_type.__name__):
                 self._exporter.clear()
-                turn_tracker, _, trace_observer, tracing_context = self._create_observers()
+                tracing_context = TracingContext()
+                trace_observer, observers = self._create_observers(tracing_context=tracing_context)
+                turn_tracker = observers[0]
                 processor = IdentityFilter()
 
                 async def notify_tracker(frame, tracker=turn_tracker, source=processor):
@@ -507,7 +509,7 @@ class TestTurnTraceObserver(unittest.IsolatedAsyncioTestCase):
                     self.assertTrue(turn_span.is_recording())
                     self.assertIs(tracing_context.get_turn_context(), turn_context)
 
-                    with self._tracer.start_as_current_span(
+                    with trace.get_tracer(__name__).start_as_current_span(
                         "downstream-service", context=tracing_context.get_turn_context()
                     ):
                         pass

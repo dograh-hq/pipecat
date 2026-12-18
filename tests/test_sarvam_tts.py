@@ -7,6 +7,7 @@
 import asyncio
 import json
 import time
+import unittest
 from contextlib import asynccontextmanager
 from urllib.parse import parse_qs, urlparse
 
@@ -21,7 +22,7 @@ from pipecat.frames.frames import (
     TTSUpdateSettingsFrame,
 )
 from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
-from pipecat.services.sarvam.tts import SarvamHttpTTSService, SarvamTTSService
+from pipecat.services.sarvam.tts import SarvamHttpTTSService, SarvamTTSService, _SpeakableTextFilter
 from pipecat.services.settings import TTSSettings
 from pipecat.tests.utils import SleepFrame, run_test
 from pipecat.utils.asyncio.task_manager import TaskManager
@@ -577,3 +578,35 @@ async def test_no_dict_id_is_sent_by_default(sarvam):
 
     assert "dict_id" not in sarvam.config
     assert "dict_id" not in payload
+
+
+class TestSpeakableTextFilter(unittest.IsolatedAsyncioTestCase):
+    """Sarvam rejects requests holding no target-language character."""
+
+    async def test_punctuation_only_text_is_emptied(self):
+        filter = _SpeakableTextFilter()
+
+        # A doubled full stop is split by sentence aggregation, stranding this.
+        self.assertEqual(await filter.filter("."), "")
+        self.assertEqual(await filter.filter(".."), "")
+        self.assertEqual(await filter.filter("…"), "")
+        self.assertEqual(await filter.filter(" -- "), "")
+        self.assertEqual(await filter.filter("🙂"), "")
+
+    async def test_speakable_text_passes_through_unchanged(self):
+        filter = _SpeakableTextFilter()
+
+        for text in (
+            "hamare teeno models alag-alag power requirements ke liye bane hain.",
+            "दूसरी तरफ, इलेक्ट्रिक मोटर में सीधे बैटरी से ताकत मिलती है।",
+            "X45",
+            "123",
+        ):
+            self.assertEqual(await filter.filter(text), text)
+
+    async def test_script_is_not_assumed_to_be_latin(self):
+        """Devanagari, Han and Cyrillic are speakable exactly as Latin is."""
+        filter = _SpeakableTextFilter()
+
+        for text in ("हाँ", "你好", "да"):
+            self.assertEqual(await filter.filter(text), text)

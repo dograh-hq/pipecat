@@ -423,7 +423,10 @@ class AudioBufferProcessor(FrameProcessor):
             resampled = await self._resample_output_audio(frame)
             if self._use_unmixed_audio_for_bot_track:
                 unmixed = await self._unmixed_output_resampler.resample(
-                    frame.unmixed_audio if frame.unmixed_audio is not None else frame.audio,
+                    mix_channels(
+                        frame.unmixed_audio if frame.unmixed_audio is not None else frame.audio,
+                        frame.num_channels,
+                    ),
                     frame.sample_rate,
                     self._sample_rate,
                 )

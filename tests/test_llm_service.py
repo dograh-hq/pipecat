@@ -326,7 +326,7 @@ class TestLLMService(unittest.IsolatedAsyncioTestCase):
         service = MockLLMService()
         service._requires_node_transition_context_aggregation = Mock(return_value=True)
         service._call_event_handler = AsyncMock()
-        await self._run_function_calls_inline(service)
+        await _set_up(service)
 
         handler_started_after_ack = False
 
@@ -365,9 +365,11 @@ class TestLLMService(unittest.IsolatedAsyncioTestCase):
             ]
         )
 
+        await _finish_function_calls(service)
         self.assertTrue(handler_started_after_ack)
         self.assertEqual(type(recorded_frames[0]), NodeTransitionStartedFrame)
         self.assertEqual(type(recorded_frames[1]), FunctionCallsStartedFrame)
+
     async def _record_started_and_in_progress(self, service: MockLLMService):
         recorded_frames = []
 

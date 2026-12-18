@@ -354,6 +354,7 @@ async def test_transcribes_against_a_deepgram_websocket():
     transcripts = [f for f in down if isinstance(f, TranscriptionFrame)]
     assert [(f.text, f.finalized) for f in transcripts] == [("hello", False), ("world", True)]
     assert transcripts[0].result["metadata"]["request_id"] == "req-123"
+    assert service._request_id == "req-123"
     assert extract_deepgram_probability(transcripts[0]) == 0.99
 
 
@@ -599,3 +600,27 @@ async def test_speaker_format_update_does_not_reconnect():
 
     assert len(server.queries) == 2
     assert server.queries[1]["language"] == "es"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("code", [1000, 1011])
+async def test_stream_logs_handshake_request_id_and_close_code(code):
+    def headers(connection, request, response):
+        response.headers["dg-request-id"] = "handshake-id"
+        response.headers["Set-Cookie"] = "a=1"
+        response.headers["Set-Cookie"] = "b=2"
+
+    async def close(ws):
+        await ws.close(code=code, reason="stream ended")
+
+    async with serve(close, "127.0.0.1", 0, process_response=headers) as server:
+        stt = DeepgramSTTService(
+            api_key="test", base_url=f"ws://127.0.0.1:{server.sockets[0].getsockname()[1]}"
+        )
+        with captured_logs() as logs:
+            async with started(stt):
+                await eventually(
+                    lambda: (
+                        f"request_id='handshake-id': stream closed code={code}" in logs.getvalue()
+                    )
+                )
