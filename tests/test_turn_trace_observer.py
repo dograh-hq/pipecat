@@ -10,6 +10,7 @@ import unittest
 from unittest.mock import patch
 
 try:
+    from opentelemetry import trace
     from opentelemetry.sdk.trace import TracerProvider
     from opentelemetry.sdk.trace.export import SimpleSpanProcessor, SpanExporter, SpanExportResult
 
@@ -61,25 +62,33 @@ if HAS_OPENTELEMETRY:
             with self._lock:
                 self._spans.clear()
 
+    _exporter: "_InMemorySpanExporter | None" = None
+
+    def _install_exporter() -> "_InMemorySpanExporter":
+        """Export the spans of the global tracer provider to memory."""
+        global _exporter
+        if _exporter is not None:
+            return _exporter
+        _exporter = _InMemorySpanExporter()
+        processor = SimpleSpanProcessor(_exporter)
+        existing = trace.get_tracer_provider()
+        if isinstance(existing, TracerProvider):
+            existing.add_span_processor(processor)
+        else:
+            provider = TracerProvider()
+            provider.add_span_processor(processor)
+            trace.set_tracer_provider(provider)
+        return _exporter
+
 
 @unittest.skipUnless(HAS_OPENTELEMETRY, "opentelemetry not installed")
 class TestTurnTraceObserver(unittest.IsolatedAsyncioTestCase):
     """Tests for TurnTraceObserver."""
 
     def setUp(self):
-        """Set up a fresh provider and exporter for each test.
-
-        We create a dedicated TracerProvider per test and inject its tracer
-        directly into the observer, avoiding the global provider singleton.
-        """
-        self._exporter = _InMemorySpanExporter()
-        self._provider = TracerProvider()
-        self._provider.add_span_processor(SimpleSpanProcessor(self._exporter))
-        self._tracer = self._provider.get_tracer("pipecat.turn")
-
-    def tearDown(self):
-        """Shut down the provider to flush spans."""
-        self._provider.shutdown()
+        """Collect the spans this test finishes."""
+        self._exporter = _install_exporter()
+        self._exporter.clear()
 
     def _create_observers(self, conversation_id=None, tracing_context=None):
         """Create a standard set of turn/trace observers.
@@ -89,7 +98,8 @@ class TestTurnTraceObserver(unittest.IsolatedAsyncioTestCase):
             tracing_context: Optional TracingContext instance.
 
         Returns:
-            Tuple of (turn_tracker, latency_tracker, trace_observer, tracing_context).
+            Tuple of (trace_observer, observers), where observers are all the
+            observers run_test needs.
         """
         tracing_context = tracing_context or TracingContext()
         turn_tracker = TurnTrackingObserver(turn_end_timeout_secs=0.2)
@@ -100,13 +110,7 @@ class TestTurnTraceObserver(unittest.IsolatedAsyncioTestCase):
             conversation_id=conversation_id,
             tracing_context=tracing_context,
         )
-        # Inject the test tracer so spans go to our in-memory exporter
-        trace_observer._tracer = self._tracer
-        return turn_tracker, latency_tracker, trace_observer, tracing_context
-
-    def _all_observers(self, trace_observer):
-        """Return the list of observers needed for run_test."""
-        return [trace_observer._turn_tracker, trace_observer._latency_tracker, trace_observer]
+        return trace_observer, [turn_tracker, latency_tracker, trace_observer]
 
     def _get_spans_by_name(self, name):
         """Return finished spans with the given name."""
@@ -117,7 +121,7 @@ class TestTurnTraceObserver(unittest.IsolatedAsyncioTestCase):
         return [s for s in self._exporter.get_finished_spans() if "turn.number" in s.attributes]
 
     def test_trace_url_can_be_retrieved_for_persistence(self):
-        _, _, trace_observer, _ = self._create_observers(conversation_id="persisted-call")
+        trace_observer, _ = self._create_observers(conversation_id="persisted-call")
         trace_observer.start_conversation_tracing("persisted-call")
         trace_id = trace_observer.get_trace_id()
         self.assertIsNotNone(trace_id)
@@ -133,7 +137,7 @@ class TestTurnTraceObserver(unittest.IsolatedAsyncioTestCase):
 
     async def test_conversation_span_created_on_start_frame(self):
         """Test that a conversation span is created when StartFrame is observed."""
-        _, _, trace_observer, _ = self._create_observers(conversation_id="test-conv")
+        trace_observer, observers = self._create_observers(conversation_id="test-conv")
         processor = IdentityFilter()
 
         frames_to_send = [
@@ -155,7 +159,7 @@ class TestTurnTraceObserver(unittest.IsolatedAsyncioTestCase):
             processor,
             frames_to_send=frames_to_send,
             expected_down_frames=expected_down_frames,
-            observers=self._all_observers(trace_observer),
+            observers=observers,
         )
 
         # End conversation to flush the conversation span (normally done by PipelineWorker._cleanup)
@@ -168,7 +172,7 @@ class TestTurnTraceObserver(unittest.IsolatedAsyncioTestCase):
 
     async def test_turn_spans_created_for_each_turn(self):
         """Test that a turn span is created for each conversation turn."""
-        _, _, trace_observer, _ = self._create_observers()
+        trace_observer, observers = self._create_observers()
         processor = IdentityFilter()
 
         frames_to_send = [
@@ -201,7 +205,7 @@ class TestTurnTraceObserver(unittest.IsolatedAsyncioTestCase):
             processor,
             frames_to_send=frames_to_send,
             expected_down_frames=expected_down_frames,
-            observers=self._all_observers(trace_observer),
+            observers=observers,
         )
 
         turn_spans = self._get_turn_spans()
@@ -212,7 +216,7 @@ class TestTurnTraceObserver(unittest.IsolatedAsyncioTestCase):
 
     async def test_turn_spans_are_children_of_conversation(self):
         """Test that turn spans are parented under the conversation span."""
-        _, _, trace_observer, _ = self._create_observers()
+        trace_observer, observers = self._create_observers()
         processor = IdentityFilter()
 
         frames_to_send = [
@@ -234,7 +238,7 @@ class TestTurnTraceObserver(unittest.IsolatedAsyncioTestCase):
             processor,
             frames_to_send=frames_to_send,
             expected_down_frames=expected_down_frames,
-            observers=self._all_observers(trace_observer),
+            observers=observers,
         )
 
         # End conversation to flush the conversation span
@@ -252,7 +256,7 @@ class TestTurnTraceObserver(unittest.IsolatedAsyncioTestCase):
 
     async def test_interrupted_turn_marked(self):
         """Test that an interrupted turn span has was_interrupted=True."""
-        _, _, trace_observer, _ = self._create_observers()
+        trace_observer, observers = self._create_observers()
         processor = IdentityFilter()
 
         frames_to_send = [
@@ -275,7 +279,7 @@ class TestTurnTraceObserver(unittest.IsolatedAsyncioTestCase):
             processor,
             frames_to_send=frames_to_send,
             expected_down_frames=expected_down_frames,
-            observers=self._all_observers(trace_observer),
+            observers=observers,
         )
 
         # End conversation to flush remaining spans
@@ -290,7 +294,7 @@ class TestTurnTraceObserver(unittest.IsolatedAsyncioTestCase):
     async def test_tracing_context_updated_during_turn(self):
         """Test that TracingContext is populated during a turn and cleared after."""
         tracing_ctx = TracingContext()
-        _, _, trace_observer, _ = self._create_observers(tracing_context=tracing_ctx)
+        trace_observer, observers = self._create_observers(tracing_context=tracing_ctx)
         processor = IdentityFilter()
 
         frames_to_send = [
@@ -312,7 +316,7 @@ class TestTurnTraceObserver(unittest.IsolatedAsyncioTestCase):
             processor,
             frames_to_send=frames_to_send,
             expected_down_frames=expected_down_frames,
-            observers=self._all_observers(trace_observer),
+            observers=observers,
         )
 
         # After the turn ends, turn context should be cleared
@@ -321,7 +325,7 @@ class TestTurnTraceObserver(unittest.IsolatedAsyncioTestCase):
     async def test_tracing_context_cleared_after_conversation_end(self):
         """Test that TracingContext is cleared when conversation tracing ends."""
         tracing_ctx = TracingContext()
-        _, _, trace_observer, _ = self._create_observers(tracing_context=tracing_ctx)
+        trace_observer, observers = self._create_observers(tracing_context=tracing_ctx)
         processor = IdentityFilter()
 
         frames_to_send = [
@@ -343,7 +347,7 @@ class TestTurnTraceObserver(unittest.IsolatedAsyncioTestCase):
             processor,
             frames_to_send=frames_to_send,
             expected_down_frames=expected_down_frames,
-            observers=self._all_observers(trace_observer),
+            observers=observers,
         )
 
         # Manually end conversation tracing (as PipelineWorker._cleanup does)
@@ -365,7 +369,6 @@ class TestTurnTraceObserver(unittest.IsolatedAsyncioTestCase):
             additional_span_attributes=extra_attrs,
             tracing_context=tracing_ctx,
         )
-        trace_observer._tracer = self._tracer
         processor = IdentityFilter()
 
         frames_to_send = [
@@ -403,10 +406,10 @@ class TestTurnTraceObserver(unittest.IsolatedAsyncioTestCase):
         tracing_ctx_a = TracingContext()
         tracing_ctx_b = TracingContext()
 
-        _, _, trace_observer_a, _ = self._create_observers(
+        trace_observer_a, observers_a = self._create_observers(
             conversation_id="conv-a", tracing_context=tracing_ctx_a
         )
-        _, _, trace_observer_b, _ = self._create_observers(
+        trace_observer_b, observers_b = self._create_observers(
             conversation_id="conv-b", tracing_context=tracing_ctx_b
         )
 
@@ -434,13 +437,13 @@ class TestTurnTraceObserver(unittest.IsolatedAsyncioTestCase):
                 processor_a,
                 frames_to_send=frames,
                 expected_down_frames=expected,
-                observers=self._all_observers(trace_observer_a),
+                observers=observers_a,
             ),
             run_test(
                 processor_b,
                 frames_to_send=frames,
                 expected_down_frames=expected,
-                observers=self._all_observers(trace_observer_b),
+                observers=observers_b,
             ),
         )
 
@@ -471,7 +474,9 @@ class TestTurnTraceObserver(unittest.IsolatedAsyncioTestCase):
         for terminal_frame_type in (EndFrame, CancelFrame):
             with self.subTest(frame=terminal_frame_type.__name__):
                 self._exporter.clear()
-                turn_tracker, _, trace_observer, tracing_context = self._create_observers()
+                tracing_context = TracingContext()
+                trace_observer, observers = self._create_observers(tracing_context=tracing_context)
+                turn_tracker = observers[0]
                 processor = IdentityFilter()
 
                 async def notify_tracker(frame, tracker=turn_tracker, source=processor):
@@ -504,7 +509,7 @@ class TestTurnTraceObserver(unittest.IsolatedAsyncioTestCase):
                     self.assertTrue(turn_span.is_recording())
                     self.assertIs(tracing_context.get_turn_context(), turn_context)
 
-                    with self._tracer.start_as_current_span(
+                    with trace.get_tracer(__name__).start_as_current_span(
                         "downstream-service", context=tracing_context.get_turn_context()
                     ):
                         pass
@@ -522,30 +527,42 @@ class TestTurnTraceObserver(unittest.IsolatedAsyncioTestCase):
 
     async def test_end_conversation_closes_active_turn(self):
         """Test that end_conversation_tracing closes any active turn span."""
-        _, _, trace_observer, _ = self._create_observers()
+        tracing_ctx = TracingContext()
+        trace_observer, (turn_tracker, _, _) = self._create_observers(tracing_context=tracing_ctx)
+        processor = IdentityFilter()
 
-        # Manually start conversation and a turn
+        # Start the conversation and a turn the user never finishes.
         trace_observer.start_conversation_tracing("conv-end-test")
-        await trace_observer._handle_turn_started(1)
+        await turn_tracker.on_push_frame(
+            FramePushed(
+                source=processor,
+                destination=processor,
+                frame=UserStartedSpeakingFrame(),
+                direction=FrameDirection.DOWNSTREAM,
+                timestamp=0,
+            )
+        )
+        await asyncio.sleep(0.05)
 
-        self.assertIsNotNone(trace_observer._current_span)
-        self.assertIsNotNone(trace_observer._conversation_span)
+        self.assertIsNotNone(trace_observer.get_current_turn_context())
+        self.assertIsNotNone(tracing_ctx.get_conversation_context())
 
         # End conversation — should close both turn and conversation
         trace_observer.end_conversation_tracing()
 
-        self.assertIsNone(trace_observer._current_span)
-        self.assertIsNone(trace_observer._conversation_span)
+        self.assertIsNone(trace_observer.get_current_turn_context())
+        self.assertIsNone(tracing_ctx.get_conversation_context())
 
         # Check span attributes
         turn_spans = self._get_turn_spans()
         self.assertEqual(len(turn_spans), 1)
         self.assertTrue(turn_spans[0].attributes["turn.was_interrupted"])
         self.assertTrue(turn_spans[0].attributes["turn.ended_by_conversation_end"])
+        self.assertEqual(len(self._get_spans_by_name("conversation")), 1)
 
     async def test_conversation_id_auto_generated(self):
         """Test that a conversation ID is auto-generated when none is provided."""
-        _, _, trace_observer, _ = self._create_observers(conversation_id=None)
+        trace_observer, observers = self._create_observers(conversation_id=None)
         processor = IdentityFilter()
 
         frames_to_send = [
@@ -567,7 +584,7 @@ class TestTurnTraceObserver(unittest.IsolatedAsyncioTestCase):
             processor,
             frames_to_send=frames_to_send,
             expected_down_frames=expected_down_frames,
-            observers=self._all_observers(trace_observer),
+            observers=observers,
         )
 
         # End conversation to flush the conversation span

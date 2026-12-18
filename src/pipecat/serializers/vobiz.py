@@ -115,7 +115,7 @@ class VobizFrameSerializer(FrameSerializer):
         """
         self._sample_rate = self._params.sample_rate or setup.audio_in_sample_rate
 
-    async def serialize(self, frame: Frame) -> str | bytes | None:
+    async def serialize(self, frame: Frame) -> list[str | bytes]:
         """Serializes a Pipecat frame to Vobiz WebSocket format.
 
         Handles conversion of various frame types to Vobiz WebSocket messages.
@@ -134,10 +134,10 @@ class VobizFrameSerializer(FrameSerializer):
         ):
             self._hangup_attempted = True
             await self._hang_up_call()
-            return None
+            return []
         elif isinstance(frame, InterruptionFrame):
             answer = {"event": "clearAudio", "streamId": self._stream_id}
-            return json.dumps(answer)
+            return [json.dumps(answer)]
         elif isinstance(frame, AudioRawFrame):
             data = frame.audio
 
@@ -147,7 +147,7 @@ class VobizFrameSerializer(FrameSerializer):
             )
             if serialized_data is None or len(serialized_data) == 0:
                 # Ignoring in case we don't have audio
-                return None
+                return []
 
             payload = base64.b64encode(serialized_data).decode("utf-8")
             answer = {
@@ -160,14 +160,14 @@ class VobizFrameSerializer(FrameSerializer):
                 "streamId": self._stream_id,
             }
 
-            return json.dumps(answer)
+            return [json.dumps(answer)]
         elif isinstance(frame, (OutputTransportMessageFrame, OutputTransportMessageUrgentFrame)):
             if self.should_ignore_frame(frame):
-                return None
-            return json.dumps(frame.message)
+                return []
+            return [json.dumps(frame.message)]
 
         # Return None for unhandled frames
-        return None
+        return []
 
     async def _hang_up_call(self):
         """Hang up the Vobiz call using Vobiz's REST API."""
@@ -229,7 +229,7 @@ class VobizFrameSerializer(FrameSerializer):
                 f"Exception: {type(e).__name__}: {e}"
             )
 
-    async def deserialize(self, data: str | bytes) -> Frame | None:
+    async def deserialize(self, data: str | bytes) -> list[Frame]:
         """Deserializes Vobiz WebSocket data to Pipecat frames.
 
         Handles conversion of Vobiz media events to appropriate Pipecat frames.
@@ -244,12 +244,12 @@ class VobizFrameSerializer(FrameSerializer):
             message = json.loads(data)
         except json.JSONDecodeError:
             logger.warning(f"Failed to parse JSON message: {data}")
-            return None
+            return []
 
         if message.get("event") == "media":
             payload_base64 = message.get("media", {}).get("payload")
             if not payload_base64:
-                return None
+                return []
             payload = base64.b64decode(payload_base64)
 
             # Input: Convert Vobiz's 8kHz μ-law to PCM at pipeline input rate
@@ -258,22 +258,22 @@ class VobizFrameSerializer(FrameSerializer):
             )
             if deserialized_data is None or len(deserialized_data) == 0:
                 # Ignoring in case we don't have audio
-                return None
+                return []
 
             audio_frame = InputAudioRawFrame(
                 audio=deserialized_data, num_channels=1, sample_rate=self._sample_rate
             )
-            return audio_frame
+            return [audio_frame]
         elif message.get("event") == "dtmf":
             digit = message.get("dtmf", {}).get("digit")
 
             if not digit:
-                return None
+                return []
 
             try:
-                return InputDTMFFrame(KeypadEntry(digit))
+                return [InputDTMFFrame(KeypadEntry(digit))]
             except ValueError:
                 # Handle case where string doesn't match any enum value
-                return None
+                return []
         else:
-            return None
+            return []

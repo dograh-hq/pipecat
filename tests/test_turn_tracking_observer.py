@@ -197,7 +197,6 @@ class TestTurnTrackingObserver(unittest.IsolatedAsyncioTestCase):
             "Turn 2 ended (interrupted: False)",
         ]
         self.assertEqual(turn_events, expected_events)
-        self.assertEqual(turn_observer._turn_count, 2)
 
     async def test_user_speaks_twice_before_bot(self):
         """Test when user speaks twice before bot responds, should be same turn."""
@@ -432,7 +431,6 @@ class TestTurnTrackingObserver(unittest.IsolatedAsyncioTestCase):
             "Turn 1 ended (interrupted: False)",
         ]
         self.assertEqual(turn_events, expected_events)
-        self.assertEqual(turn_observer._turn_count, 1)
 
     async def test_cancel_frame_preserves_active_turn_for_downstream_tracing(self):
         """CancelFrame must not end tracing before downstream processors finish."""
@@ -642,7 +640,6 @@ class TestTurnTrackingObserver(unittest.IsolatedAsyncioTestCase):
             "Turn 1 ended (interrupted: False)",  # Ends due to timeout, not EndFrame
         ]
         self.assertEqual(turn_events, expected_events)
-        self.assertEqual(turn_observer._turn_count, 1)
 
     async def test_cleanup_cancels_pending_turn_end_timer(self):
         """Test that cleanup cancels the turn end timer and releases what it holds.
@@ -650,7 +647,7 @@ class TestTurnTrackingObserver(unittest.IsolatedAsyncioTestCase):
         The pipeline can be torn down before the observer receives its EndFrame
         or CancelFrame, so cleanup is the last chance to cancel the timer.
         """
-        turn_observer = TurnTrackingObserver(turn_end_timeout_secs=10)
+        turn_observer = TurnTrackingObserver(turn_end_timeout_secs=0.1)
         processor = IdentityFilter()
 
         turn_ended = []
@@ -675,17 +672,13 @@ class TestTurnTrackingObserver(unittest.IsolatedAsyncioTestCase):
         await turn_observer.on_push_frame(stopped)
         del stopped
 
-        timer = turn_observer._end_turn_timer
-        self.assertIsNotNone(timer)
-
         await turn_observer.cleanup()
 
-        self.assertTrue(timer.cancelled())
-        self.assertIsNone(turn_observer._end_turn_timer)
         # The timer's callback no longer holds the frame data (and the pipeline).
         gc.collect()
         self.assertIsNone(stopped_ref())
-        await asyncio.sleep(0)
+        # The turn would have ended by now if the timer were still running.
+        await asyncio.sleep(0.3)
         self.assertEqual(turn_ended, [])
 
 

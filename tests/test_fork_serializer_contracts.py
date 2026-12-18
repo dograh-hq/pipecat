@@ -46,7 +46,7 @@ async def test_vobiz_uses_v18_setup_and_filters_rtvi_messages():
         await serializer.serialize(
             OutputTransportMessageFrame(message={"label": "rtvi-ai", "type": "test"})
         )
-        is None
+        == []
     )
 
 

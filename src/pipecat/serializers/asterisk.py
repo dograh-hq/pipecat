@@ -157,7 +157,7 @@ class AsteriskFrameSerializer(FrameSerializer):
         """
         self._sample_rate = self._params.sample_rate or setup.audio_in_sample_rate
 
-    async def serialize(self, frame: Frame) -> str | bytes | None:
+    async def serialize(self, frame: Frame) -> list[str | bytes]:
         """Serializes a Pipecat frame to Asterisk WebSocket format.
 
         Converts PCM audio to G.711 mu-law and sends as raw binary bytes.
@@ -188,7 +188,7 @@ class AsteriskFrameSerializer(FrameSerializer):
                     logger.warning(
                         f"No transfer strategy configured for channel {self._channel_id}"
                     )
-                return None
+                return []
             elif (
                 self._params.auto_hang_up
                 and not self._hangup_attempted
@@ -207,11 +207,11 @@ class AsteriskFrameSerializer(FrameSerializer):
                         logger.error(f"Hangup strategy failed for channel {self._channel_id}")
                 else:
                     logger.warning(f"No hangup strategy configured for channel {self._channel_id}")
-                return None
+                return []
         elif isinstance(frame, InterruptionFrame):
             # Asterisk doesn't have a buffer clear command over the audio websocket.
             # Returning None; the transport will stop sending audio.
-            return None
+            return []
         elif isinstance(frame, AudioRawFrame):
             data = frame.audio
 
@@ -220,14 +220,14 @@ class AsteriskFrameSerializer(FrameSerializer):
                 data, frame.sample_rate, self._asterisk_sample_rate, self._output_resampler
             )
             if serialized_data is None or len(serialized_data) == 0:
-                return None
+                return []
 
             # Asterisk expects raw binary ulaw bytes (no JSON wrapper, no base64)
-            return serialized_data
+            return [serialized_data]
 
-        return None
+        return []
 
-    async def deserialize(self, data: str | bytes) -> Frame | None:
+    async def deserialize(self, data: str | bytes) -> list[Frame]:
         """Deserializes Asterisk WebSocket data to Pipecat frames.
 
         Binary messages contain raw G.711 mu-law audio bytes.
@@ -248,20 +248,20 @@ class AsteriskFrameSerializer(FrameSerializer):
                 self._input_resampler,
             )
             if deserialized_data is None or len(deserialized_data) == 0:
-                return None
+                return []
 
             audio_frame = InputAudioRawFrame(
                 audio=deserialized_data,
                 num_channels=1,  # Asterisk sends mono audio
                 sample_rate=self._sample_rate,
             )
-            return audio_frame
+            return [audio_frame]
         else:
             # Text message = control event, JSON or plain text
             message = _parse_control_message(data if isinstance(data, str) else str(data))
             if message is None:
                 logger.warning(f"Unrecognised control message from Asterisk: {data}")
-                return None
+                return []
 
             event = message.get("event") or message.get("type")
             if event == "MEDIA_START":
@@ -271,7 +271,7 @@ class AsteriskFrameSerializer(FrameSerializer):
                 # event name is logged above DEBUG.
                 logger.info(f"Asterisk WebSocket event: {event}")
                 logger.debug(f"Asterisk WebSocket event payload: {message}")
-            return None
+            return []
 
     def _log_media_start(self, message: dict) -> None:
         """Record what Asterisk declares about the stream it is about to send.

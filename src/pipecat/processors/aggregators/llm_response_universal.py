@@ -75,6 +75,7 @@ from pipecat.frames.frames import (
     TextFrame,
     TranscriptionFinalizedFrame,
     TranscriptionFrame,
+    TranscriptionSpeaker,
     TranslationFrame,
     TTSStartedFrame,
     TTSTextFrame,
@@ -135,6 +136,7 @@ from pipecat.utils.context.llm_context_summarization import (
 from pipecat.utils.deprecation import warn_deprecated
 from pipecat.utils.string import TextPartForConcatenation, concatenate_aggregated_text
 from pipecat.utils.text.base_text_aggregator import TextType
+from pipecat.utils.text.speakers import speaker_index, speaker_tag
 from pipecat.utils.time import time_now_iso8601
 
 
@@ -176,7 +178,18 @@ class LLMUserAggregatorParams:
             progress (e.g. an asynchronous function call, or a task delegated
             to an `LLMWithBackend` backend), before the aggregator emits an
             `on_user_waiting` event. Set to 0 to disable waiting detection.
-        vad_analyzer: Voice Activity Detection analyzer instance.
+        user_idle_on_client_connected: Whether the wait for the user also
+            starts when a client connects, so a user who stays quiet from the
+            start of a conversation that opens on their turn, such as a call
+            with no greeting, is reported idle. A bot that speaks first cancels
+            it.
+        vad_analyzer: Voice Activity Detection analyzer instance. When None, a
+            ``SileroVADAnalyzer`` runs while the active user turn strategies
+            need VAD (see ``UserTurnStrategies.requires_vad``), as the
+            defaults do. It stops running when a service recommends strategies
+            that don't, such as a realtime LLM service or an STT service with
+            its own turn detection. Silero supports 8000 and 16000 Hz input;
+            at other rates no default analyzer runs.
         empty_user_turn: How to respond to a user turn that ends with no
             transcript. By default, the bot answers such a turn when it
             interrupted the bot, and leaves it unanswered otherwise. ``None``
@@ -214,6 +227,7 @@ class LLMUserAggregatorParams:
     user_turn_stop_timeout: float = 5.0
     user_idle_timeout: float = 0
     user_waiting_timeout: float = 0
+    user_idle_on_client_connected: bool = False
     vad_analyzer: VADAnalyzer | None = None
     empty_user_turn: EmptyUserTurnConfig | None = field(default_factory=EmptyUserTurnConfig)
     filter_incomplete_user_turns: bool = False
@@ -879,24 +893,21 @@ class LLMUserAggregator(LLMContextAggregator):
         self._user_idle_controller = UserIdleController(
             user_idle_timeout=self._params.user_idle_timeout,
             user_waiting_timeout=self._params.user_waiting_timeout,
+            user_idle_on_client_connected=self._params.user_idle_on_client_connected,
         )
         self._user_idle_controller.add_event_handler("on_user_turn_idle", self._on_user_turn_idle)
         self._user_idle_controller.add_event_handler("on_user_waiting", self._on_user_waiting)
 
-        # VAD controller
+        # VAD controller. Without an analyzer of the user's, a default one is
+        # created at setup, and runs while the active strategies need VAD; see
+        # _setup_default_vad() and _update_default_vad().
         self._vad_controller: VADController | None = None
+        self._vad_is_default = (
+            self._params.vad_analyzer is None and user_turn_strategies.requires_vad
+        )
+        self._vad_active = True
         if self._params.vad_analyzer:
-            self._vad_controller = VADController(
-                self._params.vad_analyzer,
-                audio_idle_timeout=self._params.audio_idle_timeout,
-            )
-            self._vad_controller.add_event_handler("on_speech_started", self._on_vad_speech_started)
-            self._vad_controller.add_event_handler("on_speech_stopped", self._on_vad_speech_stopped)
-            self._vad_controller.add_event_handler(
-                "on_speech_activity", self._on_vad_speech_activity
-            )
-            self._vad_controller.add_event_handler("on_push_frame", self._on_push_frame)
-            self._vad_controller.add_event_handler("on_broadcast_frame", self._on_broadcast_frame)
+            self._vad_controller = self._create_vad_controller(self._params.vad_analyzer)
 
     @property
     def user_turn_controller(self) -> UserTurnController:
@@ -911,6 +922,8 @@ class LLMUserAggregator(LLMContextAggregator):
         """
         await super().setup(setup)
         self._expressive = setup.enable_expressive_conversation
+        if self._vad_is_default:
+            await self._setup_default_vad(setup.audio_in_sample_rate)
         if self._vad_controller:
             await self._vad_controller.setup(setup)
 
@@ -1033,7 +1046,7 @@ class LLMUserAggregator(LLMContextAggregator):
         else:
             await self.push_frame(frame, direction)
 
-        if self._vad_controller:
+        if self._vad_controller and self._vad_active:
             await self._vad_controller.process_frame(frame)
 
         await self._user_turn_controller.process_frame(frame)
@@ -1234,6 +1247,50 @@ class LLMUserAggregator(LLMContextAggregator):
             provided.merge_with(user_turn_strategies, params) if provided else user_turn_strategies
         )
         await self._user_turn_controller.update_strategies(strategies)
+        self._update_default_vad()
+
+    def _create_vad_controller(self, vad_analyzer: VADAnalyzer) -> VADController:
+        controller = VADController(vad_analyzer, audio_idle_timeout=self._params.audio_idle_timeout)
+        controller.add_event_handler("on_speech_started", self._on_vad_speech_started)
+        controller.add_event_handler("on_speech_stopped", self._on_vad_speech_stopped)
+        controller.add_event_handler("on_speech_activity", self._on_vad_speech_activity)
+        controller.add_event_handler("on_push_frame", self._on_push_frame)
+        controller.add_event_handler("on_broadcast_frame", self._on_broadcast_frame)
+        return controller
+
+    async def _setup_default_vad(self, sample_rate: int):
+        """Create the default Silero VAD analyzer, if it supports the input sample rate."""
+        if self._vad_controller:
+            return
+        if sample_rate not in (8000, 16000):
+            logger.warning(
+                f"{self}: no default VAD analyzer, as Silero needs 8000 or 16000 Hz input "
+                f"(audio_in_sample_rate: {sample_rate}). Pass a vad_analyzer if the user "
+                "turn strategies need one."
+            )
+            return
+        from pipecat.audio.vad.silero import SileroVADAnalyzer
+
+        # Loading the model takes a moment; keep it off the event loop.
+        vad_analyzer = await asyncio.to_thread(SileroVADAnalyzer)
+        self._vad_controller = self._create_vad_controller(vad_analyzer)
+        logger.debug(f"{self}: no VAD analyzer given; using SileroVADAnalyzer.")
+
+    def _update_default_vad(self):
+        """Run the default VAD analyzer only while the active strategies need it."""
+        if not self._vad_is_default:
+            return
+        active = self._user_turn_controller.user_turn_strategies.requires_vad
+        if active != self._vad_active:
+            self._vad_active = active
+            if active:
+                logger.debug(
+                    f"{self}: default VAD analyzer running; the active strategies need it."
+                )
+            else:
+                logger.debug(
+                    f"{self}: default VAD analyzer stopped; the active strategies don't need it."
+                )
 
     def _warn_on_discarded_interruption_setting(
         self, service_name: str, recommended: UserTurnStrategies
@@ -1317,6 +1374,7 @@ class LLMUserAggregator(LLMContextAggregator):
             are_user_provided_custom_strategies=self._params.user_turn_strategies is not None,
         )
         await self._user_turn_controller.update_strategies(strategies)
+        self._update_default_vad()
 
     async def _realtime_handoff_flush(self) -> None:
         """Commit the user message in realtime mode, allowing for late transcripts.
@@ -1974,9 +2032,13 @@ class LLMAssistantAggregator(LLMContextAggregator):
         self._realtime_service_mode = _realtime_service_mode
         self._paired_user_aggregator = _paired_user_aggregator
 
-        self._function_calls_in_progress: dict[
-            str, FunctionCallInProgressFrame | FunctionCallsStartedFrame
-        ] = {}
+        self._function_calls_in_progress: dict[str, FunctionCallInProgressFrame | None] = {}
+        # Group of each call announced by FunctionCallsStartedFrame, for the
+        # calls whose in-progress frame (which carries the group) hasn't arrived.
+        self._announced_group_ids: dict[str, str | None] = {}
+        # Cancels that overtook their call's in-progress frame (a cancel is a
+        # system frame), each settled once that frame lands.
+        self._cancels_awaiting_in_progress: dict[str, FunctionCallCancelFrame] = {}
         self._function_calls_image_results: dict[str, UserImageRawFrame] = {}
         # Markers seen on LLMMarkerFrames: the only text stripped from
         # transcripts, whatever marker set the service is configured with.
@@ -1990,6 +2052,7 @@ class LLMAssistantAggregator(LLMContextAggregator):
         # re-invocation until the bot stops speaking. This flag is set to True in that case
         # so that `BotStoppedSpeakingFrame` knows to push a context frame. Multiple results
         # arriving in the same speaking window are bundled into a single deferred push.
+        # A response that starts meanwhile settles it, as it does an owed push.
         self._push_context_on_bot_stopped_speaking: bool = False
 
         # A function call result asked to run inference and the push hasn't happened yet:
@@ -2007,6 +2070,9 @@ class LLMAssistantAggregator(LLMContextAggregator):
         self._thought_append_to_context = False
         self._thought_llm: str = ""
         self._thought_aggregation: list[TextPartForConcatenation] = []
+        # The speaker of the text aggregated last, for a TTS service that voices
+        # several speakers.
+        self._aggregation_speaker: TranscriptionSpeaker | None = None
         self._thought_start_time: str = ""
 
         # Context summarization — always create the summarizer so that manually
@@ -2053,7 +2119,7 @@ class LLMAssistantAggregator(LLMContextAggregator):
         counts as synchronous.
         """
         return any(
-            isinstance(frame, FunctionCallsStartedFrame) or frame.cancel_on_interruption
+            frame is None or frame.cancel_on_interruption
             for frame in self._function_calls_in_progress.values()
         )
 
@@ -2076,9 +2142,8 @@ class LLMAssistantAggregator(LLMContextAggregator):
     async def reset(self):
         """Reset the aggregation state."""
         await super().reset()
+        self._aggregation_speaker = None
         await self._reset_thought_aggregation()  # Just to be safe
-        self._push_context_on_bot_stopped_speaking = False
-        self._context_push_owed = False
 
     async def _reset_thought_aggregation(self):
         """Reset the thought aggregation state."""
@@ -2115,6 +2180,7 @@ class LLMAssistantAggregator(LLMContextAggregator):
             await self.push_frame(frame, direction)
         elif isinstance(frame, LLMFullResponseStartFrame):
             self._context_push_owed = False
+            self._push_context_on_bot_stopped_speaking = False
             await self._handle_llm_start(frame)
         elif isinstance(frame, LLMFullResponseEndFrame):
             await self._handle_llm_end(frame)
@@ -2296,8 +2362,11 @@ class LLMAssistantAggregator(LLMContextAggregator):
             The frame pushed.
         """
         frame = await super().push_context_frame(direction)
-        self._push_context_on_bot_stopped_speaking = False
-        self._context_push_owed = False
+        # Only an upstream push runs the LLM. A downstream one, such as the record of a
+        # finished assistant turn, leaves a held or owed run in place.
+        if direction == FrameDirection.UPSTREAM:
+            self._push_context_on_bot_stopped_speaking = False
+            self._context_push_owed = False
         return frame
 
     async def _handle_llm_run(self, frame: LLMRunFrame):
@@ -2332,7 +2401,9 @@ class LLMAssistantAggregator(LLMContextAggregator):
         # The output transport sends a BotStoppedSpeakingFrame right after the
         # interruption, and it is handled before the turn closes. Drop the
         # context push waiting for it: it belongs to the cancelled response.
+        # An owed push goes with it: the user's new turn brings a run of its own.
         self._push_context_on_bot_stopped_speaking = False
+        self._context_push_owed = False
 
         if not self._assistant_turn_start_timestamp:
             await self.reset()
@@ -2371,7 +2442,16 @@ class LLMAssistantAggregator(LLMContextAggregator):
         function_names = [f"{f.function_name}:{f.tool_call_id}" for f in frame.function_calls]
         logger.debug(f"{self} FunctionCallsStartedFrame: {function_names}")
         for function_call in frame.function_calls:
-            self._function_calls_in_progress[function_call.tool_call_id] = frame
+            self._function_calls_in_progress[function_call.tool_call_id] = None
+            self._announced_group_ids[function_call.tool_call_id] = frame.group_id
+
+    def _has_pending_siblings(self, group_id: str, tool_call_id: str) -> bool:
+        """Whether another call of the group is still running or not yet in progress."""
+        return any(
+            other_id != tool_call_id
+            and (f.group_id if f else self._announced_group_ids.get(other_id)) == group_id
+            for other_id, f in self._function_calls_in_progress.items()
+        )
 
     async def _handle_function_call_in_progress(self, frame: FunctionCallInProgressFrame):
         logger.debug(
@@ -2408,6 +2488,11 @@ class LLMAssistantAggregator(LLMContextAggregator):
             )
 
         self._function_calls_in_progress[frame.tool_call_id] = frame
+        self._announced_group_ids.pop(frame.tool_call_id, None)
+
+        cancel = self._cancels_awaiting_in_progress.pop(frame.tool_call_id, None)
+        if cancel:
+            await self._handle_function_call_cancel(cancel)
 
     async def _handle_function_call_result(self, frame: FunctionCallResultFrame):
         logger.debug(
@@ -2420,11 +2505,18 @@ class LLMAssistantAggregator(LLMContextAggregator):
             return
 
         in_progress_frame = self._function_calls_in_progress[frame.tool_call_id]
-        if isinstance(in_progress_frame, FunctionCallsStartedFrame):
+        if in_progress_frame is None:
             # Started, but its in-progress frame hasn't arrived: there's nothing
             # yet to attach the result to.
             logger.warning(
                 f"FunctionCallResultFrame tool_call_id [{frame.tool_call_id}] is not in progress"
+            )
+            return
+
+        if frame.function_name != in_progress_frame.function_name:
+            logger.warning(
+                f"FunctionCallResultFrame [{frame.function_name}:{frame.tool_call_id}] doesn't"
+                f" match the call in progress [{in_progress_frame.function_name}], ignoring it"
             )
             return
 
@@ -2458,21 +2550,14 @@ class LLMAssistantAggregator(LLMContextAggregator):
             elif frame.run_llm is not None:
                 # If the frame is indicating we should run the LLM, do it.
                 run_llm = frame.run_llm
+            elif group_id:
+                # Run the LLM when this is the last call of the group to settle.
+                # Siblings announced but not yet in progress count too. The
+                # current call is excluded, since it can still be in the list
+                # when this is an intermediate "update".
+                run_llm = not self._has_pending_siblings(group_id, frame.tool_call_id)
             else:
-                # Run the LLM when this is the last function call in the group
-                # to complete. If group_id is set, only consider sibling calls;
-                # otherwise always execute as soon as we receive the result.
-                if group_id:
-                    run_llm = not any(
-                        f.group_id == group_id
-                        # We are now able to receive "updates", so the current
-                        # frame can still be in the in progress list, and we need to
-                        # ignore it.
-                        and tool_call_id != frame.tool_call_id
-                        for tool_call_id, f in self._function_calls_in_progress.items()
-                    )
-                else:
-                    run_llm = True
+                run_llm = True
 
         if run_llm:
             self._context_push_owed = True
@@ -2571,23 +2656,27 @@ class LLMAssistantAggregator(LLMContextAggregator):
         logger.debug(
             f"{self} FunctionCallCancelFrame: [{frame.function_name}:{frame.tool_call_id}]"
         )
-        function_call = self._function_calls_in_progress.get(frame.tool_call_id)
+        if frame.tool_call_id not in self._function_calls_in_progress:
+            return
+        function_call = self._function_calls_in_progress[frame.tool_call_id]
         if function_call is None:
+            # The cancel overtook the call's in-progress frame, which the output
+            # transport holds behind the speech before the call. That frame is
+            # uninterruptible and always lands; the cancel is settled then, so
+            # the call's group keeps waiting for it meanwhile.
+            self._cancels_awaiting_in_progress[frame.tool_call_id] = frame
             return
 
         # Update context with the function call cancellation. An async call is
         # settled with a developer message, the same channel its results use,
         # whether or not the conversation moved on, since the notice says the
         # call did not complete and asks for the user to be told.
-        if isinstance(function_call, FunctionCallInProgressFrame):
-            if function_call.cancel_on_interruption:
-                self._update_function_call_result(
-                    frame.function_name, frame.tool_call_id, "CANCELLED"
-                )
-            else:
-                self._context.add_message(
-                    async_tool_messages.build_cancelled_message(frame.tool_call_id)
-                )
+        if function_call.cancel_on_interruption:
+            self._update_function_call_result(frame.function_name, frame.tool_call_id, "CANCELLED")
+        else:
+            self._context.add_message(
+                async_tool_messages.build_cancelled_message(frame.tool_call_id)
+            )
 
         group_id = function_call.group_id
         del self._function_calls_in_progress[frame.tool_call_id]
@@ -2598,9 +2687,7 @@ class LLMAssistantAggregator(LLMContextAggregator):
         # Hold off while siblings from the same LLM response are still running:
         # whichever of them settles last runs inference, with this cancellation
         # already in the context.
-        if group_id and any(
-            f.group_id == group_id for f in self._function_calls_in_progress.values()
-        ):
+        if group_id and self._has_pending_siblings(group_id, frame.tool_call_id):
             return
 
         await self._maybe_push_context()
@@ -2760,6 +2847,17 @@ class LLMAssistantAggregator(LLMContextAggregator):
         if len(text) == 0:
             return
 
+        # A TTS service that voices several speakers takes each speaker's tag
+        # out of the text it speaks; it is written back where the speaker
+        # changes, so the LLM reads who said what.
+        if (
+            isinstance(frame, AggregatedTextFrame)
+            and frame.speaker
+            and frame.speaker != self._aggregation_speaker
+        ):
+            text = speaker_tag(speaker_index(frame.speaker)) + text
+            self._aggregation_speaker = frame.speaker
+
         self._aggregation.append(
             TextPartForConcatenation(
                 text, includes_inter_part_spaces=frame.includes_inter_frame_spaces
@@ -2799,6 +2897,7 @@ class LLMAssistantAggregator(LLMContextAggregator):
         # after it was read.
         if frame.kind == "silent":
             self._aggregation = []
+            self._aggregation_speaker = None
 
     async def _handle_thought_start(self, frame: LLMThoughtStartFrame):
         await self._reset_thought_aggregation()

@@ -7,12 +7,14 @@
 """Connection handling of Deepgram Flux STT against a local fake Flux server.
 
 Most tests run the service in a test pipeline fed with real-time 20 ms audio
-frames; the disconnect tests drive its connection directly. The fake server
-can reject handshakes, drop a connection, never confirm one with
-``Connected``, or stop reading so the client's close goes unanswered.
+frames; the disconnect tests set the service up and stop it directly. The fake
+server can reject handshakes, drop a connection, close one when it receives a
+Configure, never confirm one with ``Connected``, or stop reading so the
+client's close goes unanswered.
 """
 
 import asyncio
+import functools
 import json
 import time
 from dataclasses import dataclass, field
@@ -20,10 +22,12 @@ from http import HTTPStatus
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
+from websockets.asyncio.client import connect
 from websockets.asyncio.server import serve
 from websockets.protocol import State
 
 from pipecat.frames.frames import (
+    EndFrame,
     InputAudioRawFrame,
     MetricsFrame,
     ProposedUserStoppedSpeakingFrame,
@@ -36,6 +40,9 @@ from pipecat.services.deepgram.flux.stt import DeepgramFluxSTTService
 from pipecat.services.deepgram.flux.stt_base import DeepgramFluxSTTSettings
 from pipecat.services.dograh.flux.stt import DograhFluxSTTService
 from pipecat.tests.utils import SleepFrame, run_test
+from pipecat.utils.asyncio.task_manager import TaskManager
+from pipecat.utils.network import QuickFailureTracker
+from tests.frame_processor_helpers import frame_processor_setup
 
 FRAME_SECONDS = 0.02
 
@@ -51,15 +58,15 @@ class _FakeFlux:
     resume_turn: bool = False
     # How many connections, from the first, never get Connected; None for all.
     unconfirmed: int | None = 0
-    # Answer the upgrade with a header repeated, as a load balancer's
-    # stickiness cookies are.
-    repeat_header: bool = False
-    handshakes: int = 0
-    audio_per_connection: list[int] = field(default_factory=list)
-    requests: list = field(default_factory=list)
     # Stop reading once the connection is confirmed, so the client's close
     # goes unanswered until the test resumes reading.
     stop_reading: bool = False
+    # Close a connection as soon as it receives a Configure.
+    close_on_configure: bool = False
+    repeat_header: bool = False
+    requests: list = field(default_factory=list)
+    handshakes: int = 0
+    audio_per_connection: list[int] = field(default_factory=list)
     open_connections: int = 0
     close_codes: list[int | None] = field(default_factory=list)
     connections: list = field(default_factory=list)
@@ -98,6 +105,8 @@ class _FakeFlux:
             websocket.transport.pause_reading()
         async for message in websocket:
             if not isinstance(message, bytes):
+                if self.close_on_configure and json.loads(message)["type"] == "Configure":
+                    await websocket.close()
                 continue
             self.audio_per_connection[index] += 1
             if index == 1 and self.resume_turn and self.audio_per_connection[1] == 3:
@@ -129,7 +138,7 @@ def transport(request):
     return request.param
 
 
-async def _run(server: _FakeFlux, seconds: float, configure=None, *, transport):
+async def _run(server: _FakeFlux, seconds: float, frames=None, *, transport, **service_kwargs):
     async with serve(
         server.handle,
         "127.0.0.1",
@@ -139,15 +148,15 @@ async def _run(server: _FakeFlux, seconds: float, configure=None, *, transport):
     ) as s:
         url = f"ws://127.0.0.1:{s.sockets[0].getsockname()[1]}"
         service = (
-            DograhFluxSTTService(api_key="test-key", base_url=url, correlation_id="call-123")
+            DograhFluxSTTService(
+                api_key="test-key", base_url=url, correlation_id="call-123", **service_kwargs
+            )
             if transport == "managed"
-            else DeepgramFluxSTTService(api_key="test-key", url=url)
+            else DeepgramFluxSTTService(api_key="test-key", url=url, **service_kwargs)
         )
-        if configure:
-            configure(service)
         down, _ = await run_test(
             service,
-            frames_to_send=_audio_frames(seconds),
+            frames_to_send=frames or _audio_frames(seconds),
             pipeline_params=PipelineParams(enable_usage_metrics=True),
         )
         # Give a connection still being served time to record what it received.
@@ -174,17 +183,6 @@ async def test_a_failed_first_connect_is_retried_in_the_background(transport):
 
 
 @pytest.mark.asyncio
-async def test_a_handshake_with_a_repeated_header_connects(transport):
-    server = _FakeFlux(repeat_header=True)
-
-    service, _ = await _run(server, transport=transport, seconds=0.5)
-
-    assert server.handshakes == 1
-    assert server.audio_per_connection[0] > 0
-    assert service.is_usable
-
-
-@pytest.mark.asyncio
 async def test_a_dropped_connection_is_replaced_by_one_new_connection(transport):
     server = _FakeFlux(drop_first_after=10)
 
@@ -192,6 +190,25 @@ async def test_a_dropped_connection_is_replaced_by_one_new_connection(transport)
 
     assert len(server.audio_per_connection) == 2
     assert server.audio_per_connection[1] > 0
+
+
+@pytest.mark.asyncio
+async def test_reconnect_uses_the_updated_end_of_turn_threshold(transport):
+    server = _FakeFlux(close_on_configure=True)
+    update = STTUpdateSettingsFrame(delta=DeepgramFluxSTTService.Settings(eot_threshold=0.9))
+
+    await _run(
+        server,
+        transport=transport,
+        seconds=0.5,
+        frames=[*_audio_frames(0.2), update, *_audio_frames(0.3)],
+        settings=DeepgramFluxSTTService.Settings(eot_threshold=0.7),
+    )
+
+    assert [
+        parse_qs(urlsplit(connection.request.path).query)["eot_threshold"]
+        for connection in server.connections
+    ] == [["0.7"], ["0.9"]]
 
 
 def _turn_ends(down) -> tuple[list[tuple[str, bool]], list[int]]:
@@ -233,13 +250,15 @@ async def test_speech_continuing_after_a_drop_becomes_a_new_turn(transport):
 
 @pytest.mark.asyncio
 async def test_a_turn_ends_when_reconnecting_gives_up(transport):
-    def fast_backoff(service):
-        service._reconnect_backoff_min_wait = 0.01
-        service._reconnect_backoff_max_wait = 0.01
-
     server = _FakeFlux(drop_first_after=10, drop_mid_turn=True, reject_after=1)
 
-    service, down = await _run(server, transport=transport, seconds=1.0, configure=fast_backoff)
+    service, down = await _run(
+        server,
+        transport=transport,
+        seconds=1.0,
+        reconnect_backoff_min_wait=0.01,
+        reconnect_backoff_max_wait=0.01,
+    )
 
     transcripts, stops = _turn_ends(down)
     assert transcripts == [("hello there", False)]
@@ -248,11 +267,10 @@ async def test_a_turn_ends_when_reconnecting_gives_up(transport):
 
 
 @pytest.mark.asyncio
-async def test_an_unconfirmed_connection_is_retried(monkeypatch, transport):
-    monkeypatch.setattr(DeepgramFluxSTTService, "_CONNECTION_TIMEOUT", 0.1)
+async def test_an_unconfirmed_connection_is_retried(transport):
     server = _FakeFlux(unconfirmed=1)
 
-    service, _ = await _run(server, transport=transport, seconds=0.5)
+    service, _ = await _run(server, transport=transport, seconds=0.5, connection_timeout=0.1)
 
     assert server.handshakes == 2
     assert server.audio_per_connection[1] > 0
@@ -261,17 +279,15 @@ async def test_an_unconfirmed_connection_is_retried(monkeypatch, transport):
 
 @pytest.mark.asyncio
 async def test_connections_that_never_confirm_are_given_up_after_three(monkeypatch, transport):
-    monkeypatch.setattr(DeepgramFluxSTTService, "_CONNECTION_TIMEOUT", 0.1)
+    # As in production, the wait for Connected outlasts the time after which a
+    # connection counts as stable rather than a quick failure.
+    monkeypatch.setattr(
+        "pipecat.services.websocket_service.QuickFailureTracker",
+        functools.partial(QuickFailureTracker, min_stable_duration=0.05),
+    )
     server = _FakeFlux(unconfirmed=None)
 
-    def stable_before_timeout(service):
-        # As in production, the wait for Connected outlasts the time after
-        # which a connection counts as stable rather than a quick failure.
-        service._quick_failure_tracker.min_stable_duration = 0.05
-
-    service, _ = await _run(
-        server, transport=transport, seconds=1.0, configure=stable_before_timeout
-    )
+    service, _ = await _run(server, transport=transport, seconds=1.0, connection_timeout=0.1)
 
     assert server.handshakes == 3
     assert not service.is_usable
@@ -282,15 +298,18 @@ async def test_audio_keeps_flowing_while_the_provider_is_down(transport):
     # The connection drops and every reconnect is rejected. Reconnecting
     # happens in the background, so frames pass through the service on time
     # while each attempt fails and backs off.
-    def long_backoff(service):
-        service._reconnect_backoff_min_wait = 30
-        service._reconnect_backoff_max_wait = 30
-
     server = _FakeFlux(drop_first_after=5, reject_after=1)
 
     start = time.monotonic()
     _, down = await asyncio.wait_for(
-        _run(server, transport=transport, seconds=0.5, configure=long_backoff), 10
+        _run(
+            server,
+            transport=transport,
+            seconds=0.5,
+            reconnect_backoff_min_wait=30,
+            reconnect_backoff_max_wait=30,
+        ),
+        10,
     )
 
     assert time.monotonic() - start < 3
@@ -305,6 +324,17 @@ async def test_stopping_does_not_reconnect(transport):
     await asyncio.sleep(0.3)
 
     assert server.handshakes == 1
+
+
+@pytest.mark.asyncio
+async def test_a_handshake_with_a_repeated_header_connects(transport):
+    server = _FakeFlux(repeat_header=True)
+
+    service, _ = await _run(server, transport=transport, seconds=0.5)
+
+    assert server.handshakes == 1
+    assert server.audio_per_connection[0] > 0
+    assert service.is_usable
 
 
 @pytest.mark.asyncio
@@ -386,73 +416,101 @@ async def _wait_for(condition, timeout: float = 2.0) -> bool:
     return condition()
 
 
+@dataclass
+class _ClientConnections:
+    """The connections the service opens, as the client sees them."""
+
+    opened: list = field(default_factory=list)
+
+    async def connect(self, *args, **kwargs):
+        websocket = await connect(*args, **kwargs)
+        self.opened.append(websocket)
+        return websocket
+
+
 async def _connected_service(server: _FakeFlux, url: str) -> DeepgramFluxSTTService:
+    """Set the service up, which connects it, outside a pipeline."""
     service = DeepgramFluxSTTService(api_key="test-key", url=url)
-    service._websocket_url = url
-    await service._connect_websocket()
+    await service.setup(frame_processor_setup(TaskManager()))
     assert await _wait_for(lambda: server.open_connections == 1)
     return service
 
 
+@pytest.fixture
+def client_connections(monkeypatch) -> _ClientConnections:
+    connections = _ClientConnections()
+    monkeypatch.setattr("pipecat.services.websocket_service.websocket_connect", connections.connect)
+    return connections
+
+
 @pytest.mark.asyncio
-async def test_disconnecting_closes_the_connection_cleanly():
+async def test_stopping_closes_the_connection_cleanly():
     server = _FakeFlux()
     async with serve(server.handle, "127.0.0.1", 0) as s:
         service = await _connected_service(
             server, f"ws://127.0.0.1:{s.sockets[0].getsockname()[1]}"
         )
 
-        await service._disconnect_websocket()
+        await service.stop(EndFrame())
 
         assert await _wait_for(lambda: server.open_connections == 0)
+        await service.cleanup()
     assert server.close_codes == [1000]
 
 
 @pytest.mark.asyncio
-async def test_a_disconnect_cancelled_before_close_stream_still_closes_the_connection():
+async def test_a_stop_cancelled_before_close_stream_still_closes_the_connection(
+    client_connections, monkeypatch
+):
     """A cancelled teardown can't leave the session holding a Flux concurrency slot."""
     server = _FakeFlux()
     async with serve(server.handle, "127.0.0.1", 0) as s:
         service = await _connected_service(
             server, f"ws://127.0.0.1:{s.sockets[0].getsockname()[1]}"
         )
+        websocket = client_connections.opened[0]
+        send = websocket.send
         sending = asyncio.Event()
 
-        async def stalled_close_stream():
-            # A send waiting on a full write buffer.
-            sending.set()
-            await asyncio.Event().wait()
+        async def stalled_close_stream(message):
+            if "CloseStream" in message:
+                # A send waiting on a full write buffer.
+                sending.set()
+                await asyncio.Event().wait()
+            await send(message)
 
-        service._send_close_stream = stalled_close_stream
-        disconnect = asyncio.create_task(service._disconnect_websocket())
+        monkeypatch.setattr(websocket, "send", stalled_close_stream)
+        stop = asyncio.create_task(service.stop(EndFrame()))
         await sending.wait()
 
-        disconnect.cancel()
+        stop.cancel()
         with pytest.raises(asyncio.CancelledError):
-            await disconnect
+            await stop
 
-        assert service._websocket is None
+        assert await _wait_for(lambda: websocket.state is State.CLOSED, timeout=0.2)
         assert await _wait_for(lambda: server.open_connections == 0, timeout=1.0)
+        await service.cleanup()
 
 
 @pytest.mark.asyncio
-async def test_a_disconnect_cancelled_during_the_close_handshake_does_not_wait_for_flux():
+async def test_a_stop_cancelled_during_the_close_handshake_does_not_wait_for_flux(
+    client_connections,
+):
     server = _FakeFlux(stop_reading=True)
     async with serve(server.handle, "127.0.0.1", 0) as s:
         service = await _connected_service(
             server, f"ws://127.0.0.1:{s.sockets[0].getsockname()[1]}"
         )
-        websocket = service._websocket
-        assert websocket is not None
-        disconnect = asyncio.create_task(service._disconnect_websocket())
+        websocket = client_connections.opened[0]
+        stop = asyncio.create_task(service.stop(EndFrame()))
         assert await _wait_for(lambda: websocket.state is State.CLOSING)
 
-        disconnect.cancel()
+        stop.cancel()
         with pytest.raises(asyncio.CancelledError):
-            await disconnect
+            await stop
 
-        assert service._websocket is None
         # Ended at once, without waiting on Flux to answer the close.
         assert await _wait_for(lambda: websocket.state is State.CLOSED, timeout=0.2)
         server.connections[0].transport.resume_reading()
         assert await _wait_for(lambda: server.open_connections == 0)
+        await service.cleanup()
