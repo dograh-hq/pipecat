@@ -58,7 +58,6 @@ from pipecat.utils.context.message_sanitization import (
 )
 from pipecat.utils.tracing.langfuse_helpers import (
     build_llm_output_payload,
-    mark_trace_public,
     set_stt_output_attributes,
     set_tts_input_attributes,
     standardize_messages_to_chatml,
@@ -400,7 +399,6 @@ def traced_tts(func: Callable | None = None, *, name: str | None = None) -> Call
                         parent = _get_turn_context(service) or _get_parent_service_context(service)
                         tracer = trace.get_tracer("pipecat")
                         span = tracer.start_span("tts", context=parent)
-                        mark_trace_public(span)
                         service._tts_spans[context_id] = {"span": span, "ttfb_recorded": False}
 
                         settings = getattr(service, "_settings", None)
@@ -673,7 +671,6 @@ def traced_stt(func: Callable | None = None, *, name: str | None = None) -> Call
                 )
                 span = tracer.start_span("stt", context=parent, start_time=start_time_ns)
                 try:
-                    mark_trace_public(span)
                     settings = getattr(service, "_settings", None)
                     add_stt_span_attributes(
                         span=span,
@@ -1010,8 +1007,6 @@ def traced_llm(func: Callable | None = None, *, name: str | None = None) -> Call
                     span_name, context=parent_context
                 ) as current_span:
                     try:
-                        mark_trace_public(current_span)
-
                         # Store original method and output aggregator
                         original_push_frame = self.push_frame
                         output_text = ""
@@ -1239,9 +1234,6 @@ def traced_gemini_live(operation: str) -> Callable:
                     span_name, context=parent_context
                 ) as current_span:
                     try:
-                        # Enable sharing public traces
-                        mark_trace_public(current_span)
-
                         # Base service attributes
                         model_name = _get_model_name(self)
                         voice_id = getattr(self, "_voice_id", None)
@@ -1407,9 +1399,6 @@ def traced_openai_realtime(operation: str) -> Callable:
                     span_name, context=parent_context
                 ) as current_span:
                     try:
-                        # Enable sharing public traces
-                        mark_trace_public(current_span)
-
                         # Base service attributes
                         model_name = _get_model_name(self)
 
@@ -1774,7 +1763,6 @@ def traced_realtime_llm(cls: P) -> P:
         tracer = trace.get_tracer("pipecat")
         start_ns = int(start_secs * 1e9)
         span = tracer.start_span("llm_response", context=parent, start_time=start_ns)
-        mark_trace_public(span)
         state.seq += 1
         reply = _RealtimeReply(span, start_ns, answers_speech, state.seq)
         try:
@@ -1875,7 +1863,6 @@ def traced_realtime_llm(cls: P) -> P:
                 return
             tracer = trace.get_tracer("pipecat")
             span = tracer.start_span("llm_tool_call", context=turn_context(service))
-            mark_trace_public(span)
             span.set_attribute("gen_ai.operation.name", "execute_tool")
             span.set_attribute("gen_ai.tool.name", frame.function_name)
             span.set_attribute("gen_ai.tool.call.id", strip_thought_from_id(frame.tool_call_id))

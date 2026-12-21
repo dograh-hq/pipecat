@@ -896,13 +896,7 @@ def test_decorating_a_subclass_wraps_once():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("public", [False, True])
-async def test_realtime_spans_preserve_trace_visibility_and_sanitize_tool_ids(
-    exporter, svc, monkeypatch, public
-):
-    monkeypatch.setattr(
-        "pipecat.utils.tracing.langfuse_helpers._trace_public_resolver", lambda: public
-    )
+async def test_realtime_spans_keep_traces_private_and_sanitize_tool_ids(exporter, svc):
     await svc.push_frame(LLMFullResponseStartFrame())
     await svc.push_frame(LLMFullResponseEndFrame())
     call_id = "call-1__thought__private-signature"
@@ -917,5 +911,5 @@ async def test_realtime_spans_preserve_trace_visibility_and_sanitize_tool_ids(
     (reply,) = _spans(exporter, "llm_response")
     (tool,) = _spans(exporter, "llm_tool_call")
     for span in (reply, tool):
-        assert span.attributes.get("langfuse.trace.public", False) is public
+        assert "langfuse.trace.public" not in span.attributes
     assert tool.attributes["gen_ai.tool.call.id"] == "call-1"
