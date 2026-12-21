@@ -464,6 +464,7 @@ class FastAPIWebsocketOutputTransport(BaseOutputTransport):
         # this buffer accumulates outgoing audio until a full packet can be
         # emitted, preserving any remainder for subsequent sends.
         self._audio_send_buffer = bytearray()
+        self._packet_interruptible = True
 
     async def setup(self, setup: FrameProcessorSetup):
         """Set up the output transport with the frame processor setup.
@@ -533,8 +534,8 @@ class FastAPIWebsocketOutputTransport(BaseOutputTransport):
         await super().process_frame(frame, direction)
 
         if isinstance(frame, InterruptionFrame):
-            # Drop any partially buffered audio to avoid replaying stale PCM
-            if self._params.fixed_audio_packet_size:
+            # The output queue keeps uninterruptible speech playing.
+            if self._packet_interruptible:
                 self._audio_send_buffer.clear()
 
             await self._send_frame(frame)
@@ -561,7 +562,19 @@ class FastAPIWebsocketOutputTransport(BaseOutputTransport):
     async def _confirm_playback(self) -> bool:
         if not self._params.serializer:
             return False
+        if not await self._flush_audio_packet():
+            return False
         return await self._params.serializer.confirm_playback(self._client.send)
+
+    async def _flush_audio_packet(self) -> bool:
+        """Pad the remaining PCM with silence to keep the peer's fixed packet size."""
+        packet_bytes = self._params.fixed_audio_packet_size
+        if not packet_bytes or not self._audio_send_buffer:
+            return True
+        packet = bytes(self._audio_send_buffer).ljust(packet_bytes, b"\x00")
+        self._audio_send_buffer.clear()
+        async with asyncio.timeout(self._params.write_timeout_secs):
+            return await self._client.send(packet)
 
     async def _write_audio_frame(self, frame: OutputAudioRawFrame) -> bool:
         """Write an audio frame to the WebSocket with timing simulation.
@@ -574,6 +587,15 @@ class FastAPIWebsocketOutputTransport(BaseOutputTransport):
         """
         if self._client.is_closing or not self._client.is_connected:
             return False
+
+        # Keep protected samples separate from audio a barge-in can discard.
+        if (
+            self._params.fixed_audio_packet_size
+            and self._packet_interruptible != frame.interruptible
+        ):
+            if not await self._flush_audio_packet():
+                return False
+            self._packet_interruptible = frame.interruptible
 
         frame = OutputAudioRawFrame(
             audio=frame.audio,
@@ -634,8 +656,13 @@ class FastAPIWebsocketOutputTransport(BaseOutputTransport):
             while len(self._audio_send_buffer) >= packet_bytes:
                 chunk = bytes(self._audio_send_buffer[:packet_bytes])
                 del self._audio_send_buffer[:packet_bytes]
-                if not await self._client.send(chunk):
-                    return False
+                try:
+                    if not await self._client.send(chunk):
+                        self._audio_send_buffer.clear()
+                        return False
+                except asyncio.CancelledError:
+                    self._audio_send_buffer.clear()
+                    raise
             return True
         return await self._client.send(payload)
 
