@@ -135,7 +135,9 @@ class _Vobiz(FakeWebSocket):
 
 
 @asynccontextmanager
-async def _call(sarvam, *, timeout=3, sample_rate=8000, mode=TextAggregationMode.SENTENCE):
+async def _call(
+    sarvam, *, timeout=3, sample_rate=8000, mode=TextAggregationMode.SENTENCE, on_turn_stopped=None
+):
     socket = _Vobiz()
     transport = FastAPIWebsocketTransport(
         socket,  # pyright: ignore[reportArgumentType]
@@ -157,10 +159,11 @@ async def _call(sarvam, *, timeout=3, sample_rate=8000, mode=TextAggregationMode
     )
     context = LLMContext()
     output = FrameCollector()
+    assistant = LLMAssistantAggregator(context)
+    if on_turn_stopped:
+        assistant.add_event_handler("on_assistant_turn_stopped", on_turn_stopped)
     worker = PipelineWorker(
-        Pipeline(
-            [transport.input(), tts, transport.output(), output, LLMAssistantAggregator(context)]
-        ),
+        Pipeline([transport.input(), tts, transport.output(), output, assistant]),
         enable_rtvi=False,
         cancel_on_idle_timeout=False,
     )
@@ -242,6 +245,45 @@ async def test_standalone_speech_includes_the_resampler_tail_before_the_checkpoi
         await wait_until(lambda: output.of_type(TTSStoppedFrame), "end of standalone speech")
         assert await worker.flush_pipeline()
         assert [m["content"] for m in context.get_messages()] == ["Thanks."]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stage", ["during_synthesis", "pending_checkpoint"])
+@pytest.mark.parametrize("in_reply", [False, True])
+async def test_uninterruptible_speech_survives_an_interruption(sarvam, stage, in_reply):
+    stopped = []
+
+    async def on_turn_stopped(assistant, message):
+        stopped.append((message.content, message.interrupted))
+
+    async with _call(sarvam, on_turn_stopped=on_turn_stopped) as (worker, socket, output, context):
+        if in_reply:
+            await worker.queue_frame(LLMFullResponseStartFrame())
+        speech = TTSSpeakFrame("Please stay on the line.")
+        speech.interruptible = False
+        ws = await _speak(worker, sarvam, speech)
+        ws.reply(_audio(160))
+        await wait_until(lambda: socket.events("playAudio"), "first audio packet")
+        if stage == "pending_checkpoint":
+            ws.reply(_FINAL)
+            await wait_until(lambda: socket.events("checkpoint"), "playback checkpoint")
+
+        await worker.queue_frame(InterruptionFrame())
+        await wait_until(lambda: output.of_type(InterruptionFrame), "interruption")
+        assert not socket.events("clearAudio")
+        if stage == "during_synthesis":
+            ws.reply(_FINAL)
+            await wait_until(lambda: socket.events("checkpoint"), "playback checkpoint")
+
+        assert not output.of_type(TTSTextFrame)
+        socket.played(socket.events("checkpoint")[0]["name"])
+        await wait_until(lambda: output.of_type(TTSStoppedFrame), "end of protected speech")
+        assert await worker.flush_pipeline()
+        assert [m["content"] for m in context.get_messages()] == [speech.text]
+        # The surrounding reply is cut short. Standalone protected speech finishes normally.
+        assert stopped == [(speech.text, in_reply)]
+        await worker.queue_frame(InterruptionFrame())
+        await wait_until(lambda: socket.events("clearAudio"), "normal interruption after speech")
 
 
 @pytest.mark.asyncio

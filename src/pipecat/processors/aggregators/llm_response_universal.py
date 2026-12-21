@@ -78,6 +78,7 @@ from pipecat.frames.frames import (
     TranscriptionSpeaker,
     TranslationFrame,
     TTSStartedFrame,
+    TTSStoppedFrame,
     TTSTextFrame,
     UserBackchannelFrame,
     UserFileRawFrame,
@@ -2066,6 +2067,7 @@ class LLMAssistantAggregator(LLMContextAggregator):
         self._assistant_turn_start_timestamp = ""
         # Set when an interruption cuts the open turn short, until the turn closes.
         self._assistant_turn_interrupted = False
+        self._uninterruptible_tts = False
 
         self._thought_append_to_context = False
         self._thought_llm: str = ""
@@ -2174,9 +2176,14 @@ class LLMAssistantAggregator(LLMContextAggregator):
         elif isinstance(frame, LLMAssistantPushAggregationFrame):
             await self._handle_push_aggregation()
         elif isinstance(frame, _AssistantTurnInterruptedFrame):
-            await self._handle_assistant_turn_interrupted(frame)
+            await self._finish_interrupted_turn()
         elif isinstance(frame, TTSStartedFrame):
             await self._handle_tts_started(frame)
+            await self.push_frame(frame, direction)
+        elif isinstance(frame, TTSStoppedFrame) and self._uninterruptible_tts:
+            self._uninterruptible_tts = False
+            # A surrounding LLM response may have lost its end frame.
+            await self._finish_interrupted_turn()
             await self.push_frame(frame, direction)
         elif isinstance(frame, LLMFullResponseStartFrame):
             self._context_push_owed = False
@@ -2416,10 +2423,10 @@ class LLMAssistantAggregator(LLMContextAggregator):
         self._assistant_turn_interrupted = True
         await self.queue_frame(_AssistantTurnInterruptedFrame())
 
-    async def _handle_assistant_turn_interrupted(self, frame: _AssistantTurnInterruptedFrame):
-        # The turn's own end frame may have been waiting in the queue too, and
-        # already closed it.
-        if not self._assistant_turn_interrupted:
+    async def _finish_interrupted_turn(self):
+        # The turn may already have closed, or uninterruptible speech may
+        # still deliver confirmed text after the interruption marker.
+        if not self._assistant_turn_interrupted or self._uninterruptible_tts:
             return
         await self._trigger_assistant_turn_stopped(interrupted=True)
         await self.reset()
@@ -2797,6 +2804,7 @@ class LLMAssistantAggregator(LLMContextAggregator):
         await self._trigger_assistant_turn_stopped()
 
     async def _handle_tts_started(self, frame: TTSStartedFrame):
+        self._uninterruptible_tts = frame.append_to_context and not frame.interruptible
         # If this TTS output will be written to context and we don't already have an
         # open assistant turn, open one. This handles the case of TTSSpeakFrame-driven
         # utterances that have no surrounding LLM response frames to signal assistant
@@ -2807,6 +2815,8 @@ class LLMAssistantAggregator(LLMContextAggregator):
     async def _handle_push_aggregation(self):
         # LLMAssistantPushAggregationFrame is emitted at the end of
         # a TTSSpeakFrame-driven utterance to commit the spoken text.
+        if self._uninterruptible_tts:
+            self._assistant_turn_interrupted = False
         await self._trigger_assistant_turn_stopped()
 
     async def _handle_text(self, frame: TextFrame):

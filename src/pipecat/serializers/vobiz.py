@@ -29,6 +29,7 @@ from pipecat.frames.frames import (
     OutputTransportMessageFrame,
     OutputTransportMessageUrgentFrame,
     TTSStartedFrame,
+    TTSStoppedFrame,
 )
 from pipecat.processors.frame_processor import FrameProcessorSetup
 from pipecat.serializers.base_serializer import FrameSerializer
@@ -114,6 +115,7 @@ class VobizFrameSerializer(FrameSerializer):
         self._hangup_attempted = False
         self._checkpoints: dict[str, asyncio.Future[bool]] = {}
         self._playback_end = 0.0
+        self._tts_interruptible = True
         self._cleared_since_start = False
 
     def _play_audio(self, pcm: bytes) -> str:
@@ -188,6 +190,10 @@ class VobizFrameSerializer(FrameSerializer):
             await self._hang_up_call()
             return []
         elif isinstance(frame, InterruptionFrame):
+            # The output queue keeps protected speech. Clearing the peer's
+            # buffer would cut it short and invalidate its playback receipt.
+            if not self._tts_interruptible:
+                return []
             # clearAudio voids outstanding checkpoints. A delayed clearedAudio
             # can arrive after new audio starts, so invalidate them at send time.
             for played in self._checkpoints.values():
@@ -199,7 +205,11 @@ class VobizFrameSerializer(FrameSerializer):
             answer = {"event": "clearAudio", "streamId": self._stream_id}
             return [json.dumps(answer)]
         elif isinstance(frame, TTSStartedFrame):
+            self._tts_interruptible = frame.interruptible
             self._cleared_since_start = False
+            return []
+        elif isinstance(frame, TTSStoppedFrame):
+            self._tts_interruptible = True
             return []
         elif isinstance(frame, AudioRawFrame):
             pcm = await self._output_resampler.resample(
