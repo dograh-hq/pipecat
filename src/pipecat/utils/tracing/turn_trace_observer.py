@@ -22,7 +22,6 @@ from pipecat.frames.frames import StartFrame
 from pipecat.observers.base_observer import BaseObserver, FramePushed
 from pipecat.observers.turn_tracking_observer import TurnTrackingObserver
 from pipecat.observers.user_bot_latency_observer import UserBotLatencyObserver
-from pipecat.utils.tracing.langfuse_helpers import mark_trace_public
 from pipecat.utils.tracing.setup import is_tracing_available
 from pipecat.utils.tracing.tracing_context import TracingContext
 
@@ -145,14 +144,7 @@ class TurnTraceObserver(BaseObserver):
 
         self._conversation_id = conversation_id
 
-        # Create a new span for this conversation.
-        #
-        # By default we pass an empty Context() so the conversation span is a
-        # ROOT span (no parent). This matters because an ambient span from the
-        # caller (e.g. an HTTP request handler) would otherwise capture the
-        # conversation as its child, and the langfuse.trace.public attribute
-        # wouldn't land on the real root span.
-        #
+        # Keep the conversation independent of any ambient HTTP request span.
         # When a caller supplies ``conversation_parent_context`` (a remote
         # context carrying a fixed trace id), we honor it instead so several
         # independent pipelines — e.g. one per turn of a stateless text-chat
@@ -163,13 +155,6 @@ class TurnTraceObserver(BaseObserver):
         # Set span attributes
         self._conversation_span.set_attribute("conversation.id", conversation_id)
         self._conversation_span.set_attribute("conversation.type", self._conversation_type)
-
-        # Make trace public so it can be shared via URL without authentication.
-        # This is also set on child service spans (LLM, TTS, STT) in service_decorators.py
-        # because BatchSpanProcessor exports spans when they END, so child spans may arrive
-        # at Langfuse before the parent conversation span. Whichever span arrives first
-        # creates the trace, so all spans need this attribute.
-        mark_trace_public(self._conversation_span)
 
         # Set custom otel attributes if provided
         for k, v in (self._additional_span_attributes or {}).items():
@@ -314,7 +299,6 @@ class TurnTraceObserver(BaseObserver):
         """Get the Langfuse URL for the current conversation trace.
 
         This URL can be used to view the trace in the Langfuse UI.
-        The trace is public and can be shared without authentication.
 
         Returns:
             The Langfuse URL for the trace, or None if unavailable.

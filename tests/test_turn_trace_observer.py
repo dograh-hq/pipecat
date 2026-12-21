@@ -169,6 +169,7 @@ class TestTurnTraceObserver(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(conv_spans), 1)
         self.assertEqual(conv_spans[0].attributes["conversation.id"], "test-conv")
         self.assertEqual(conv_spans[0].attributes["conversation.type"], "voice")
+        self.assertNotIn("langfuse.trace.public", conv_spans[0].attributes)
 
     async def test_turn_spans_created_for_each_turn(self):
         """Test that a turn span is created for each conversation turn."""
