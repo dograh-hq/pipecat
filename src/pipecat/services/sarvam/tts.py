@@ -831,6 +831,8 @@ class SarvamTTSService(InterruptibleTTSService):
 
     Settings = SarvamTTSSettings
     _settings: Settings
+    # Sarvam's final event covers the entire flush, potentially several sentences.
+    _defer_text_until_stop = True
 
     @deprecated(
         "`SarvamTTSService.InputParams` is deprecated since 0.0.105 and will be removed in 2.0.0. "
@@ -1351,7 +1353,7 @@ class SarvamTTSService(InterruptibleTTSService):
             msg = {"type": "text", "data": {"text": text}}
             await self._websocket.send(json.dumps(msg))
         else:
-            logger.warning("WebSocket not ready, cannot send text")
+            raise RuntimeError("WebSocket not ready, cannot send text")
 
     @traced_tts
     async def run_tts(self, text: str, context_id: str) -> AsyncGenerator[Frame | None, None]:
@@ -1375,7 +1377,7 @@ class SarvamTTSService(InterruptibleTTSService):
                 await self.start_tts_usage_metrics(text)
             except Exception as e:
                 yield ErrorFrame(error=f"Unknown error occurred: {e}")
-                yield TTSStoppedFrame(context_id=context_id)
+                # Disconnect closes the context without a successful final event.
                 await self._disconnect()
                 await self._connect()
                 return

@@ -6,13 +6,18 @@
 
 """Vobiz Media Streams WebSocket protocol serializer for Pipecat."""
 
+import asyncio
 import base64
 import json
+import time
+import uuid
+from collections.abc import Awaitable, Callable
 
 from loguru import logger
 
+from pipecat.audio import g711
 from pipecat.audio.dtmf.types import KeypadEntry
-from pipecat.audio.utils import create_stream_resampler, pcm_to_ulaw, ulaw_to_pcm
+from pipecat.audio.utils import create_stream_resampler, ulaw_to_pcm
 from pipecat.frames.frames import (
     AudioRawFrame,
     CancelFrame,
@@ -23,6 +28,7 @@ from pipecat.frames.frames import (
     InterruptionFrame,
     OutputTransportMessageFrame,
     OutputTransportMessageUrgentFrame,
+    TTSStartedFrame,
 )
 from pipecat.processors.frame_processor import FrameProcessorSetup
 from pipecat.serializers.base_serializer import FrameSerializer
@@ -106,6 +112,52 @@ class VobizFrameSerializer(FrameSerializer):
             clear_after_secs=self._params.resampler_clear_after_secs
         )
         self._hangup_attempted = False
+        self._checkpoints: dict[str, asyncio.Future[bool]] = {}
+        self._playback_end = 0.0
+        self._cleared_since_start = False
+
+    def _play_audio(self, pcm: bytes) -> str:
+        """Encode wire-rate PCM and account for audio queued at the peer."""
+        audio = g711.pcm_to_ulaw(pcm)
+        self._playback_end = (
+            max(time.monotonic(), self._playback_end) + len(audio) / self._vobiz_sample_rate
+        )
+        return json.dumps(
+            {
+                "event": "playAudio",
+                "media": {
+                    "contentType": "audio/x-mulaw",
+                    "sampleRate": self._vobiz_sample_rate,
+                    "payload": base64.b64encode(audio).decode("utf-8"),
+                },
+                "streamId": self._stream_id,
+            }
+        )
+
+    async def confirm_playback(self, send: Callable[[str | bytes], Awaitable[bool]]) -> bool:
+        """Wait for Vobiz to play all audio preceding this checkpoint."""
+        if self._cleared_since_start:
+            return False
+        name = uuid.uuid4().hex
+        marker = {"event": "checkpoint", "streamId": self._stream_id, "name": name}
+        played = asyncio.get_running_loop().create_future()
+        self._checkpoints[name] = played
+        try:
+            # Unpaced transports can queue a whole utterance ahead of playback.
+            # Allow one second beyond that for the acknowledgment.
+            queued = max(0.0, self._playback_end - time.monotonic())
+            async with asyncio.timeout(queued + 1.0):
+                tail = await self._output_resampler.flush()
+                if tail and not await send(self._play_audio(tail)):
+                    return False
+                if played.done() or not await send(json.dumps(marker)):
+                    return False
+                return await played
+        except TimeoutError:
+            logger.warning("Vobiz playback checkpoint timed out")
+            return False
+        finally:
+            self._checkpoints.pop(name, None)
 
     async def setup(self, setup: FrameProcessorSetup):
         """Sets up the serializer with pipeline configuration.
@@ -136,31 +188,24 @@ class VobizFrameSerializer(FrameSerializer):
             await self._hang_up_call()
             return []
         elif isinstance(frame, InterruptionFrame):
+            # clearAudio voids outstanding checkpoints. A delayed clearedAudio
+            # can arrive after new audio starts, so invalidate them at send time.
+            for played in self._checkpoints.values():
+                if not played.done():
+                    played.set_result(False)
+            self._playback_end = 0.0
+            self._cleared_since_start = True
+            await self._output_resampler.reset()
             answer = {"event": "clearAudio", "streamId": self._stream_id}
             return [json.dumps(answer)]
+        elif isinstance(frame, TTSStartedFrame):
+            self._cleared_since_start = False
+            return []
         elif isinstance(frame, AudioRawFrame):
-            data = frame.audio
-
-            # Output: Convert PCM at frame's rate to 8kHz μ-law for Vobiz
-            serialized_data = await pcm_to_ulaw(
-                data, frame.sample_rate, self._vobiz_sample_rate, self._output_resampler
+            pcm = await self._output_resampler.resample(
+                frame.audio, frame.sample_rate, self._vobiz_sample_rate
             )
-            if serialized_data is None or len(serialized_data) == 0:
-                # Ignoring in case we don't have audio
-                return []
-
-            payload = base64.b64encode(serialized_data).decode("utf-8")
-            answer = {
-                "event": "playAudio",
-                "media": {
-                    "contentType": "audio/x-mulaw",
-                    "sampleRate": self._vobiz_sample_rate,
-                    "payload": payload,
-                },
-                "streamId": self._stream_id,
-            }
-
-            return [json.dumps(answer)]
+            return [self._play_audio(pcm)] if pcm else []
         elif isinstance(frame, (OutputTransportMessageFrame, OutputTransportMessageUrgentFrame)):
             if self.should_ignore_frame(frame):
                 return []
@@ -246,6 +291,17 @@ class VobizFrameSerializer(FrameSerializer):
             logger.warning(f"Failed to parse JSON message: {data}")
             return []
 
+        if message.get("event") == "playedStream":
+            name = message.get("name")
+            if (
+                isinstance(name, str)
+                and message.get("streamId", self._stream_id) == self._stream_id
+            ):
+                played = self._checkpoints.get(name)
+                if played and not played.done():
+                    self._playback_end = 0.0
+                    played.set_result(True)
+            return []
         if message.get("event") == "media":
             payload_base64 = message.get("media", {}).get("payload")
             if not payload_base64:

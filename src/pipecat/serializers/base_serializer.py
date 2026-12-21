@@ -8,6 +8,7 @@
 
 import functools
 from abc import abstractmethod
+from collections.abc import Awaitable, Callable
 from typing import Any
 
 from pydantic import BaseModel, model_validator
@@ -134,6 +135,14 @@ class FrameSerializer(BaseObject):
             setup: Configuration object containing setup parameters.
         """
         self._sample_rate = setup.audio_in_sample_rate
+
+    async def confirm_playback(self, send: Callable[[str | bytes], Awaitable[bool]]) -> bool:
+        """Confirm preceding audio after successful writes on a duplex transport.
+
+        Protocols with playback receipts can send a marker with ``send`` and
+        wait for it in ``deserialize``. Others rely on the writes alone.
+        """
+        return True
 
     @abstractmethod
     async def serialize(self, frame: Frame) -> list[str | bytes]:

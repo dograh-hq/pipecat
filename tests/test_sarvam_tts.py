@@ -5,6 +5,7 @@
 #
 
 import asyncio
+import base64
 import json
 import time
 import unittest
@@ -16,17 +17,32 @@ from websockets.protocol import State
 
 from pipecat.frames.frames import (
     ErrorFrame,
+    InputDTMFFrame,
+    InterruptionFrame,
+    LLMFullResponseEndFrame,
+    LLMFullResponseStartFrame,
+    LLMTextFrame,
     StartFrame,
     TTSSpeakFrame,
     TTSStoppedFrame,
+    TTSTextFrame,
     TTSUpdateSettingsFrame,
 )
+from pipecat.pipeline.pipeline import Pipeline
+from pipecat.pipeline.worker import PipelineWorker, WorkerParams
+from pipecat.processors.aggregators.llm_context import LLMContext
+from pipecat.processors.aggregators.llm_response_universal import LLMAssistantAggregator
 from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
+from pipecat.serializers.vobiz import VobizFrameSerializer
 from pipecat.services.sarvam.tts import SarvamHttpTTSService, SarvamTTSService, _SpeakableTextFilter
 from pipecat.services.settings import TTSSettings
+from pipecat.services.tts_service import TextAggregationMode
 from pipecat.tests.utils import SleepFrame, run_test
+from pipecat.transports.websocket.fastapi import FastAPIWebsocketParams, FastAPIWebsocketTransport
 from pipecat.utils.asyncio.task_manager import TaskManager
 from tests.frame_processor_helpers import frame_processor_setup
+from tests.websocket_transport_helpers import FakeWebSocket, FrameCollector, wait_until
+from tests.websocket_transport_helpers import text as websocket_text
 
 V4_FLASH = "bulbul:v4-flash"
 
@@ -57,6 +73,9 @@ class _FakeWebsocket:
 
     async def ping(self):
         pass
+
+    def reply(self, message: dict):
+        self._replies.put_nowait(json.dumps(message))
 
     async def close(self):
         self.state = State.CLOSED
@@ -97,6 +116,179 @@ def sarvam(monkeypatch) -> _FakeSarvam:
     fake = _FakeSarvam()
     monkeypatch.setattr("pipecat.services.websocket_service.websocket_connect", fake.connect)
     return fake
+
+
+class _Vobiz(FakeWebSocket):
+    fail_next_audio = False
+
+    async def send_text(self, data):
+        if self.fail_next_audio and json.loads(data)["event"] == "playAudio":
+            self.fail_next_audio = False
+            raise OSError("lost audio packet")
+        await super().send_text(data)
+
+    def events(self, event):
+        return [m for data in self.sent if (m := json.loads(data))["event"] == event]
+
+    def played(self, name):
+        self.deliver(websocket_text(json.dumps({"event": "playedStream", "name": name})))
+
+
+@asynccontextmanager
+async def _call(sarvam, *, timeout=3, sample_rate=8000, mode=TextAggregationMode.SENTENCE):
+    socket = _Vobiz()
+    transport = FastAPIWebsocketTransport(
+        socket,  # pyright: ignore[reportArgumentType]
+        FastAPIWebsocketParams(
+            audio_out_enabled=True,
+            audio_out_sample_rate=sample_rate,
+            audio_out_10ms_chunks=2,
+            audio_out_sleep_between_failures=0,
+            serializer=VobizFrameSerializer(
+                "stream", params=VobizFrameSerializer.InputParams(auto_hang_up=False)
+            ),
+        ),
+    )
+    tts = SarvamTTSService(
+        api_key="test",
+        sample_rate=sample_rate,
+        stop_frame_timeout_s=timeout,
+        text_aggregation_mode=mode,
+    )
+    context = LLMContext()
+    output = FrameCollector()
+    worker = PipelineWorker(
+        Pipeline(
+            [transport.input(), tts, transport.output(), output, LLMAssistantAggregator(context)]
+        ),
+        enable_rtvi=False,
+        cancel_on_idle_timeout=False,
+    )
+    task = asyncio.create_task(worker.run(WorkerParams(task_manager=TaskManager())))
+    try:
+        await wait_until(lambda: sarvam.connections, "Sarvam connection")
+        yield worker, socket, output, context
+    finally:
+        await worker.cancel()
+        await task
+
+
+async def _speak(worker, sarvam, phrase):
+    ws = sarvam.connections[-1]
+    start = len(ws.sent)
+    if isinstance(phrase, TTSSpeakFrame):
+        await worker.queue_frame(phrase)
+    else:
+        await worker.queue_frames(
+            [LLMFullResponseStartFrame(), LLMTextFrame(phrase), LLMFullResponseEndFrame()]
+        )
+    await wait_until(lambda: any(m["type"] == "flush" for m in ws.sent[start:]), "Sarvam flush")
+    return ws
+
+
+def _audio(samples):
+    return {"type": "audio", "data": {"audio": base64.b64encode(b"\x01\x00" * samples).decode()}}
+
+
+_FINAL = {"type": "event", "data": {"event_type": "final"}}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stage", ["before_audio", "during_synthesis", "queued"])
+async def test_interrupted_sarvam_audio_does_not_commit_the_unheard_question(sarvam, stage):
+    async with _call(sarvam) as (worker, socket, output, context):
+        ws = await _speak(worker, sarvam, "Okay. Which day works?")
+        if stage != "before_audio":
+            ws.reply(_audio(8000))
+            if stage == "queued":
+                ws.reply(_FINAL)
+            await wait_until(lambda: socket.events("playAudio"), "first audio packet")
+        await worker.queue_frame(InterruptionFrame())
+        await wait_until(lambda: socket.events("clearAudio"), "interruption")
+        assert await worker.flush_pipeline()
+        assert context.get_messages() == []
+        assert not output.of_type(TTSTextFrame)
+        assert not socket.events("checkpoint")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", [TextAggregationMode.SENTENCE, TextAggregationMode.TOKEN])
+async def test_sarvam_history_waits_for_vobiz_to_play_the_last_partial_chunk(sarvam, mode):
+    async with _call(sarvam, mode=mode) as (worker, socket, output, context):
+        ws = await _speak(worker, sarvam, "Okay. Which day works?")
+        ws.reply(_audio(321))
+        ws.reply(_FINAL)
+        await wait_until(lambda: socket.events("checkpoint"), "playback checkpoint")
+        assert [json.loads(m)["event"] for m in socket.sent] == ["playAudio"] * 3 + ["checkpoint"]
+        assert not output.of_type(TTSTextFrame)
+        socket.played(socket.events("checkpoint")[0]["name"])
+        await wait_until(lambda: context.get_messages(), "assistant history")
+        assert [m["content"] for m in context.get_messages()] == ["Okay. Which day works?"]
+        assert len(socket.events("checkpoint")) == 1
+
+
+@pytest.mark.asyncio
+async def test_standalone_speech_includes_the_resampler_tail_before_the_checkpoint(sarvam):
+    async with _call(sarvam, sample_rate=16000) as (worker, socket, output, context):
+        ws = await _speak(worker, sarvam, TTSSpeakFrame("Thanks."))
+        ws.reply(_audio(320))
+        ws.reply(_FINAL)
+        await wait_until(lambda: socket.events("checkpoint"), "playback checkpoint")
+        audio = [base64.b64decode(m["media"]["payload"]) for m in socket.events("playAudio")]
+        assert len(audio[0]) == 160
+        assert len(audio) == 2 and audio[1]
+        assert json.loads(socket.sent[-1])["event"] == "checkpoint"
+        socket.played(socket.events("checkpoint")[0]["name"])
+        await wait_until(lambda: output.of_type(TTSStoppedFrame), "end of standalone speech")
+        assert await worker.flush_pipeline()
+        assert [m["content"] for m in context.get_messages()] == ["Thanks."]
+
+
+@pytest.mark.asyncio
+async def test_late_playback_receipt_cannot_commit_either_turn(sarvam):
+    async with _call(sarvam) as (worker, socket, output, context):
+        ws = await _speak(worker, sarvam, "Which day works?")
+        ws.reply(_audio(160))
+        ws.reply(_FINAL)
+        await wait_until(lambda: socket.events("checkpoint"), "first checkpoint")
+        first = socket.events("checkpoint")[0]["name"]
+        await worker.queue_frame(InterruptionFrame())
+        await wait_until(lambda: socket.events("clearAudio"), "interruption")
+        assert await worker.flush_pipeline()
+        ws = await _speak(worker, sarvam, "Let me repeat that.")
+        ws.reply(_audio(160))
+        ws.reply(_FINAL)
+        await wait_until(lambda: len(socket.events("checkpoint")) == 2, "second checkpoint")
+        second = socket.events("checkpoint")[1]["name"]
+        assert first != second
+        socket.played(first)
+        # An inbound DTMF event is a barrier behind the stale receipt.
+        socket.deliver(websocket_text(json.dumps({"event": "dtmf", "dtmf": {"digit": "1"}})))
+        await wait_until(lambda: output.of_type(InputDTMFFrame), "DTMF after stale receipt")
+        assert not output.of_type(TTSTextFrame)
+        socket.played(second)
+        socket.played(second)
+        await wait_until(lambda: context.get_messages(), "second turn")
+        assert [m["content"] for m in context.get_messages()] == ["Let me repeat that."]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["no_audio", "error", "no_final", "write", "no_receipt"])
+async def test_unconfirmed_sarvam_speech_is_discarded(sarvam, failure):
+    async with _call(sarvam, timeout=0.2) as (worker, socket, output, context):
+        ws = await _speak(worker, sarvam, "Which day works?")
+        socket.fail_next_audio = failure == "write"
+        if failure != "no_audio":
+            ws.reply(_audio(320))
+        if failure == "error":
+            ws.reply({"type": "error", "data": {"message": "synthesis failed"}})
+        elif failure != "no_final":
+            ws.reply(_FINAL)
+        await wait_until(lambda: output.of_type(TTSStoppedFrame), "end of failed turn")
+        assert await worker.flush_pipeline()
+        assert bool(socket.events("checkpoint")) == (failure == "no_receipt")
+        assert not output.of_type(TTSTextFrame)
+        assert context.get_messages() == []
 
 
 class _FakeResponse:

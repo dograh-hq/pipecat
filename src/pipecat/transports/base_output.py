@@ -52,7 +52,9 @@ from pipecat.frames.frames import (
     StartFrame,
     SystemFrame,
     TTSAudioRawFrame,
+    TTSStartedFrame,
     TTSStoppedFrame,
+    TTSTextFrame,
     VolumeFrame,
     VolumeGainFrame,
 )
@@ -349,6 +351,10 @@ class BaseOutputTransport(FrameProcessor):
             destination: The destination identifier to register.
         """
         pass
+
+    async def _confirm_playback(self) -> bool:
+        """Use successful audio writes unless the transport can verify remote playback."""
+        return True
 
     async def write_frame(self, frame: Frame) -> bool:
         """Write a frame to the transport.
@@ -684,6 +690,11 @@ class BaseOutputTransport(FrameProcessor):
             self._bot_speaking = False
             # Indicates if TTS audio has been received since the last stop.
             self._tts_audio_received = False
+            # Rechunked audio has no context ID. Track its enclosing start/stop
+            # on the audio queue, where write failures and playback are ordered.
+            self._tts_start: TTSStartedFrame | None = None
+            self._tts_written = False
+            self._playback_confirmed = False
             # Last time a BotSpeakingFrame was pushed.
             self._bot_speaking_frame_time = 0
             # How often a BotSpeakingFrame should be pushed (value should be
@@ -814,6 +825,8 @@ class BaseOutputTransport(FrameProcessor):
             # mixer-only output during the restart, causing an audible gap in
             # the background audio (made worse by telephony serializers that
             # clear the playout buffer on interruptions).
+            if self._tts_start and self._tts_start.interruptible:
+                self._tts_start = None
             self._audio_queue.reset()
             # The same goes for the audio still waiting to fill a chunk.
             self._audio_runs = deque((audio, flag) for audio, flag in self._audio_runs if flag)
@@ -904,6 +917,10 @@ class BaseOutputTransport(FrameProcessor):
             Args:
                 frame: The frame to handle synchronously.
             """
+            if isinstance(frame, TTSTextFrame) and frame.requires_playback:
+                # The last partial chunk would otherwise wait for TTSStoppedFrame,
+                # which follows the text and its assistant aggregation.
+                await self._enqueue_flushed_audio_buffer()
             await self._audio_queue.put(frame)
 
         async def handle_tts_stopped(self, frame: TTSStoppedFrame):
@@ -1275,6 +1292,24 @@ class BaseOutputTransport(FrameProcessor):
             )
             await self._write_frame(silence_frame)
 
+        async def _played(self, frame: TTSTextFrame) -> bool:
+            """Check playback once for all sentences sharing the same audio."""
+            start = self._tts_start
+            if not start or not self._tts_written or frame.context_id != start.context_id:
+                return False
+            if not self._playback_confirmed:
+                try:
+                    confirmed = await self._transport._confirm_playback()
+                except Exception as e:
+                    logger.warning(f"{self} could not confirm playback: {e}")
+                    confirmed = False
+                # An interruption can invalidate this context while we wait.
+                if not confirmed or self._tts_start is not start:
+                    self._tts_start = None
+                    return False
+                self._playback_confirmed = True
+            return True
+
         async def _audio_task_handler(self):
             """Main audio processing task handler."""
             consecutive_failures = 0
@@ -1287,6 +1322,16 @@ class BaseOutputTransport(FrameProcessor):
                     # Send some final silence so words don't cut out.
                     await self._send_silence(self._params.audio_out_end_silence_secs)
                     break
+
+                if isinstance(frame, TTSStartedFrame):
+                    self._tts_start = frame
+                    self._tts_written = False
+                    self._playback_confirmed = False
+                elif isinstance(frame, TTSStoppedFrame):
+                    self._tts_start = None
+                elif isinstance(frame, TTSTextFrame) and frame.requires_playback:
+                    if not await self._played(frame):
+                        continue
 
                 # Skip frames with no audio data (e.g. filter is buffering).
                 if isinstance(frame, OutputAudioRawFrame) and not frame.audio:
@@ -1306,6 +1351,12 @@ class BaseOutputTransport(FrameProcessor):
                 except Exception as e:
                     logger.error(f"{self} Error writing {frame} to transport: {e}")
                     push_downstream = False
+
+                if isinstance(frame, TTSAudioRawFrame):
+                    if push_downstream or not self._transport.unwritten_audio_is_failure:
+                        self._tts_written = True
+                    else:
+                        self._tts_start = None
 
                 # Handle write failures
                 if (
