@@ -185,8 +185,14 @@ async def _speak(worker, sarvam, phrase):
         await worker.queue_frames(
             [LLMFullResponseStartFrame(), LLMTextFrame(phrase), LLMFullResponseEndFrame()]
         )
-    await wait_until(lambda: any(m["type"] == "flush" for m in ws.sent[start:]), "Sarvam flush")
-    return ws
+
+    def flushed():
+        current = sarvam.connections[-1]
+        sent = current.sent[start:] if current is ws else current.sent
+        return any(m["type"] == "flush" for m in sent)
+
+    await wait_until(flushed, "Sarvam flush")
+    return sarvam.connections[-1]
 
 
 def _audio(samples):
@@ -312,6 +318,46 @@ async def test_late_playback_receipt_cannot_commit_either_turn(sarvam):
         socket.played(second)
         await wait_until(lambda: context.get_messages(), "second turn")
         assert [m["content"] for m in context.get_messages()] == ["Let me repeat that."]
+
+
+@pytest.mark.asyncio
+async def test_sarvam_final_after_audio_idle_still_requires_playback(sarvam):
+    async with _call(sarvam, timeout=0.2) as (worker, socket, output, context):
+        ws = await _speak(worker, sarvam, "Which day works?")
+        ws.reply(_audio(160))
+        await wait_until(lambda: socket.events("playAudio"), "first audio packet")
+        # The provider finishes after the normal idle deadline.
+        asyncio.get_running_loop().call_later(0.3, ws.reply, _FINAL)
+        await wait_until(
+            lambda: socket.events("checkpoint") or output.of_type(TTSStoppedFrame),
+            "playback checkpoint or expired context",
+        )
+        assert socket.events("checkpoint")
+        assert not output.of_type(TTSTextFrame)
+        socket.played(socket.events("checkpoint")[0]["name"])
+        await wait_until(lambda: context.get_messages(), "assistant history")
+        assert [m["content"] for m in context.get_messages()] == ["Which day works?"]
+
+
+@pytest.mark.asyncio
+async def test_expired_sarvam_final_cannot_end_the_next_turn(sarvam):
+    async with _call(sarvam, timeout=0.1) as (worker, socket, output, context):
+        previous = await _speak(worker, sarvam, "First response.")
+        previous.reply(_audio(160))
+        await wait_until(lambda: output.of_type(TTSStoppedFrame), "expired first turn")
+        assert await worker.flush_pipeline()
+        current = await _speak(worker, sarvam, "Second response.")
+        previous.reply(_FINAL)
+        current.reply(_audio(160))
+        current.reply(_FINAL)
+        await wait_until(
+            lambda: socket.events("checkpoint") or len(output.of_type(TTSStoppedFrame)) == 2,
+            "second turn playback",
+        )
+        assert socket.events("checkpoint")
+        socket.played(socket.events("checkpoint")[0]["name"])
+        await wait_until(lambda: context.get_messages(), "second turn in history")
+        assert [m["content"] for m in context.get_messages()] == ["Second response."]
 
 
 @pytest.mark.asyncio
@@ -844,3 +890,23 @@ class TestSpeakableTextFilter(unittest.IsolatedAsyncioTestCase):
 
         for text in ("हाँ", "你好", "да"):
             self.assertEqual(await filter.filter(text), text)
+
+
+@pytest.mark.asyncio
+async def test_failed_sarvam_handshake_does_not_retry_as_a_failed_send(monkeypatch):
+    async def offline(*args, **kwargs):
+        raise OSError("offline")
+
+    monkeypatch.setattr("pipecat.services.websocket_service.websocket_connect", offline)
+    service = _service()
+    down, up = await run_test(service, frames_to_send=[TTSSpeakFrame("Hello.")])
+
+    # Setup and the one utterance each attempt to connect once. Even a retry
+    # suppressed by handshake backoff would report a third connection error.
+    errors = [f.error for f in up if isinstance(f, ErrorFrame)]
+    assert [e for e in errors if "Error connecting to Sarvam" in e] == [
+        "Error connecting to Sarvam TTS Websocket: offline"
+    ] * 2
+    assert not any("cannot send text" in e for e in errors)
+    assert len([f for f in down if isinstance(f, TTSStoppedFrame)]) == 1
+    assert not any(isinstance(f, TTSTextFrame) for f in down)

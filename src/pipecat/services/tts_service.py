@@ -2103,7 +2103,8 @@ class TTSService(AIService):
         and text frames are emitted by the dedicated audio-context task. Routing
         them through that context's queue keeps a single consumer emitting
         everything in order; pushing directly here would let them overtake it.
-        When the context is gone, push directly.
+        When the context is gone, push directly except for speech that still
+        needs synthesis confirmation.
 
         Args:
             frames: Frames returned by register_spoken/register_skipped/finalize.
@@ -2112,8 +2113,17 @@ class TTSService(AIService):
         for f in frames:
             if context_id and self.audio_context_available(context_id):
                 await self.append_to_audio_context(context_id, f)
-            elif not (self._defer_text_until_stop and isinstance(f, TTSTextFrame)):
+            elif self._defer_text_until_stop and isinstance(f, TTSTextFrame):
+                self._warn_missing_audio_context(context_id, f.text)
+            else:
                 await self.push_frame(f)
+
+    def _warn_missing_audio_context(self, context_id: str | None, text: str):
+        """Report speech that can no longer be matched to its audio."""
+        logger.warning(
+            f"{self} audio context {context_id} is no longer available, "
+            f"not adding [{text}] to the context"
+        )
 
     async def _synthesize_text(self, text: str, context_id: str):
         """Run the service's run_tts for text, unless the service is no longer usable."""
@@ -2168,7 +2178,9 @@ class TTSService(AIService):
         # is only tags may come before anything is spoken, with no audio context.
         if self.audio_context_available(context_id):
             await self.append_to_audio_context(context_id, frame)
-        elif not self._defer_text_until_stop or not text:
+        elif self._defer_text_until_stop and text:
+            self._warn_missing_audio_context(context_id, text)
+        else:
             await self.push_frame(frame)
         # TTSTextFrame is queued; mark the spoken slot complete so any skipped
         # frames (e.g. code blocks) waiting behind it can be flushed in order.
@@ -2378,19 +2390,23 @@ class TTSService(AIService):
     async def _handle_audio_context(self, context_id: str):
         """Push an audio context's items in order until it ends or goes quiet."""
         playback = _AudioContextPlayback()
-        item = await self._next_audio_context_item(context_id)
-        while item is not None:
+        while (item := await self._next_audio_context_item(context_id, playback)) is not None:
             await self._push_audio_context_item(context_id, item, playback)
-            item = await self._next_audio_context_item(context_id)
         await self._end_audio_context(context_id, playback)
 
-    async def _next_audio_context_item(self, context_id: str) -> Frame | WordTimestamp | None:
+    async def _next_audio_context_item(
+        self, context_id: str, playback: _AudioContextPlayback
+    ) -> Frame | WordTimestamp | None:
         """Wait for the context's next item, or None once it ends or goes quiet."""
+        timeout = self._stop_frame_timeout_s
+        if self._defer_text_until_stop and playback.received_audio and playback.held_frames:
+            # The provider's final event can trail the last audio packet. Give it
+            # one more idle interval (at most a second), never treating a partial
+            # stream as confirmation of the whole utterance.
+            timeout += min(timeout, 1.0)
         while True:
             try:
-                return await self._audio_context_manager.get(
-                    context_id, timeout=self._stop_frame_timeout_s
-                )
+                return await self._audio_context_manager.get(context_id, timeout=timeout)
             except TimeoutError:
                 # A slow request (e.g. a local model synthesizing a long
                 # sentence) can take longer than the timeout to produce its
