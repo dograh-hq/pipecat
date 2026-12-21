@@ -141,6 +141,15 @@ class FrameSerializer(BaseObject):
 
         Protocols with playback receipts can send a marker with ``send`` and
         wait for it in ``deserialize``. Others rely on the writes alone.
+
+        Args:
+            send: Send a serialized payload to the peer and return whether the
+                write succeeded.
+
+        Returns:
+            True to forward the pending text after confirming the preceding
+            audio. False means playback is unconfirmed and the transport
+            skips the pending text.
         """
         return True
 
