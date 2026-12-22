@@ -558,6 +558,9 @@ class TTSTextFrame(AggregatedTextFrame):
             frame per word, which would produce per-word log entries. Set it
             only at direct construction sites (e.g. a recording-transcript frame
             constructed outside the TTS service).
+        estimated_word_end: For estimated words only, the end of the word in seconds
+            from the start of its TTS context. Output releases it once that much audio
+            has been written. Provider-timed words leave this unset.
         segment_id: ID of the AggregatedTextFrame this text is part of, when the
             TTS service built it from one. A word reported by the TTS carries the
             ID of the sentence or other segment it was spoken in.
@@ -569,6 +572,7 @@ class TTSTextFrame(AggregatedTextFrame):
             (alpha).
     """
 
+    estimated_word_end: float | None = field(default=None, kw_only=True)
     segment_id: int | None = None
     delivery: list[str] | None = field(default=None, kw_only=True)
     persist_to_logs: bool = False
@@ -3071,10 +3075,13 @@ class TTSStartedFrame(ControlFrame):
         append_to_context: Whether the spoken text for this response will be
             appended to the LLM context. Mirrors the value carried by the
             response's TTSTextFrames.
+        estimate_word_timestamps: Whether output should count written audio
+            to release estimated words for this context.
     """
 
     context_id: str | None = None
     append_to_context: bool = True
+    estimate_word_timestamps: bool = field(default=False, kw_only=True)
 
 
 @dataclass
@@ -3083,9 +3090,11 @@ class TTSStoppedFrame(ControlFrame):
 
     Parameters:
         context_id: Unique identifier for this TTS context.
+        synthesis_failed: Whether synthesis reported a failure for this context.
     """
 
     context_id: str | None = None
+    synthesis_failed: bool = field(default=False, kw_only=True)
 
 
 @dataclass
