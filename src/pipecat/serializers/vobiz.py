@@ -115,6 +115,7 @@ class VobizFrameSerializer(FrameSerializer):
         self._hangup_attempted = False
         self._checkpoints: dict[str, asyncio.Future[bool]] = {}
         self._playback_end = 0.0
+        self._protected_playback_end = 0.0
         self._tts_interruptible = True
         self._cleared_since_start = False
 
@@ -124,6 +125,8 @@ class VobizFrameSerializer(FrameSerializer):
         self._playback_end = (
             max(time.monotonic(), self._playback_end) + len(audio) / self._vobiz_sample_rate
         )
+        if not self._tts_interruptible:
+            self._protected_playback_end = self._playback_end
         return json.dumps(
             {
                 "event": "playAudio",
@@ -199,9 +202,13 @@ class VobizFrameSerializer(FrameSerializer):
             for played in self._checkpoints.values():
                 if not played.done():
                     played.set_result(False)
-            self._playback_end = 0.0
             self._cleared_since_start = True
             await self._output_resampler.reset()
+            # TTSStoppedFrame ends local writes. Vobiz can still be playing
+            # protected audio ahead of the interrupted speech in its one queue.
+            if time.monotonic() < self._protected_playback_end:
+                return []
+            self._playback_end = 0.0
             answer = {"event": "clearAudio", "streamId": self._stream_id}
             return [json.dumps(answer)]
         elif isinstance(frame, TTSStartedFrame):
@@ -310,6 +317,7 @@ class VobizFrameSerializer(FrameSerializer):
                 played = self._checkpoints.get(name)
                 if played and not played.done():
                     self._playback_end = 0.0
+                    self._protected_playback_end = 0.0
                     played.set_result(True)
             return []
         if message.get("event") == "media":
