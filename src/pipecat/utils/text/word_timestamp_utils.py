@@ -12,6 +12,10 @@ from collections.abc import Sequence
 from itertools import accumulate
 
 from pipecat.utils.context.word_timestamp_tracker import WordTime, word_time_end
+from pipecat.utils.string import SENTENCE_ENDING_PUNCTUATION
+
+_PAUSE_MARKS = SENTENCE_ENDING_PUNCTUATION | {",", "，", "、", "،"}
+_CLOSERS = "\"'”’»›)]}）】」』》〉"
 
 
 def estimate_word_end_times(words: Sequence[str], duration: float) -> list[float]:
@@ -31,7 +35,7 @@ def estimate_word_end_times(words: Sequence[str], duration: float) -> list[float
         return []
     weights = (
         math.sqrt(max(1, sum(char.isalnum() for char in word)))
-        + (1.5 if i < len(words) - 1 and word.endswith(("!", ".", ",", "?", "।")) else 0)
+        + (1.5 if i < len(words) - 1 and word.rstrip(_CLOSERS)[-1:] in _PAUSE_MARKS else 0)
         for i, word in enumerate(words)
     )
     cumulative = list(accumulate(weights))

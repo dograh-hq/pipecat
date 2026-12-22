@@ -27,6 +27,7 @@ from pipecat.audio.mixers.base_audio_mixer import BaseAudioMixer
 from pipecat.audio.resamplers.base_audio_resampler import BaseAudioResampler
 from pipecat.audio.utils import create_stream_resampler, is_silence, scale_audio
 from pipecat.frames.frames import (
+    AggregatedTextFrame,
     AssistantImageRawFrame,
     BotSpeakingFrame,
     BotStartedSpeakingFrame,
@@ -39,6 +40,7 @@ from pipecat.frames.frames import (
     HeartbeatFrame,
     InputFrame,
     InterruptionFrame,
+    LLMFullResponseEndFrame,
     MixerControlFrame,
     OutputAudioRawFrame,
     OutputDTMFFrame,
@@ -79,7 +81,8 @@ class _WordPlayback:
     """Estimated words wait for the corresponding PCM to be written."""
 
     start: TTSStartedFrame
-    words: deque[TTSTextFrame] = field(default_factory=deque)
+    words: deque[tuple[float, AggregatedTextFrame]] = field(default_factory=deque)
+    last_word_end: float = 0
     played: float = 0
     origin_ns: int | None = None
 
@@ -677,6 +680,7 @@ class BaseOutputTransport(FrameProcessor):
             # knows which context the re-chunked PCM belongs to.
             self._word_playbacks: dict[str, _WordPlayback] = {}
             self._playing: list[_WordPlayback] = []
+            self._last_estimated_pts: int | None = None
 
             # Resamples incoming audio to the output sample rate, created when
             # audio first arrives at another rate.
@@ -918,18 +922,38 @@ class BaseOutputTransport(FrameProcessor):
             Args:
                 frame: The frame with timing information to handle.
             """
+            if isinstance(frame, LLMFullResponseEndFrame) and frame.pts == self._last_estimated_pts:
+                # This response ends with an estimated word. Its PTS is useful
+                # metadata, but the audio queue determines when it has played.
+                self._last_estimated_pts = None
+                await self.handle_sync_frame(frame)
+                return
             if (
                 isinstance(frame, TTSTextFrame)
                 and frame.estimated_word_end is not None
                 and frame.context_id
             ):
+                self._last_estimated_pts = frame.pts
                 if not self._params.audio_out_enabled:
                     await self.handle_sync_frame(frame)
                     return
                 # A clock timer can run ahead of stalled or queued audio. The
                 # audio task releases these words, including late estimates.
                 if playback := self._word_playbacks.get(frame.context_id):
-                    playback.words.append(frame)
+                    playback.last_word_end = frame.estimated_word_end
+                    playback.words.append((frame.estimated_word_end, frame))
+                return
+            if (
+                isinstance(frame, AggregatedTextFrame)
+                and frame.skip_tts
+                and frame.context_id
+                and frame.pts == self._last_estimated_pts
+            ):
+                # Skipped text shares the preceding word's position in the stream.
+                if playback := self._word_playbacks.get(frame.context_id):
+                    playback.words.append((playback.last_word_end, frame))
+                else:
+                    await self.handle_sync_frame(frame)
                 return
             await self._clock_queue.put((frame.pts, next(self._clock_queue_counter), frame))
 
@@ -1149,16 +1173,17 @@ class BaseOutputTransport(FrameProcessor):
         async def _release_played_words(self, playback: _WordPlayback):
             """Push completed words, including when estimates arrive after the last write."""
             while playback.words:
-                word = playback.words[0]
-                if (
-                    word.estimated_word_end is None
-                    or word.estimated_word_end > playback.played + 1e-6
-                ):
+                end, word = playback.words[0]
+                if end > playback.played + 1e-6:
                     break
-                playback.words.popleft()
                 if playback.origin_ns is not None:
-                    word.pts = playback.origin_ns + round(word.estimated_word_end * 1e9)
+                    word.pts = playback.origin_ns + round(end * 1e9)
+                # Audio-only transports return False for unsupported text. As in
+                # the clock queue, the audio write determines spoken delivery.
                 await self._write_frame(word)
+                if not self._transport.is_usable:
+                    return
+                playback.words.popleft()
                 # An interruption can discard this context during the write.
                 if not word.context_id or self._word_playbacks.get(word.context_id) is not playback:
                     return
@@ -1370,11 +1395,16 @@ class BaseOutputTransport(FrameProcessor):
                 # If we are not able to write to the transport we shouldn't
                 # push downstream.
                 push_downstream = True
+                audio_written = False
 
                 # Try to send audio to the transport.
                 try:
                     if isinstance(frame, OutputAudioRawFrame):
                         push_downstream = await self._write_frame(frame)
+                        audio_written = push_downstream or (
+                            not self._transport.unwritten_audio_is_failure
+                            and self._transport.is_usable
+                        )
                 except Exception as e:
                     logger.error(f"{self} Error writing {frame} to transport: {e}")
                     push_downstream = False
@@ -1429,15 +1459,15 @@ class BaseOutputTransport(FrameProcessor):
                 # downstream in case anyone else needs it.
                 if push_downstream:
                     await self._transport.push_frame(frame)
-                    if isinstance(frame, TTSAudioRawFrame) and self._playing:
-                        playback = self._playing[-1]
-                        duration = len(frame.audio) / (2 * frame.num_channels * frame.sample_rate)
-                        if playback.origin_ns is None:
-                            playback.origin_ns = max(
-                                0, self._transport.get_clock().get_time() - round(duration * 1e9)
-                            )
-                        playback.played += duration
-                        await self._release_played_words(playback)
+                if audio_written and isinstance(frame, TTSAudioRawFrame) and self._playing:
+                    playback = self._playing[-1]
+                    duration = len(frame.audio) / (2 * frame.num_channels * frame.sample_rate)
+                    if playback.origin_ns is None:
+                        playback.origin_ns = max(
+                            0, self._transport.get_clock().get_time() - round(duration * 1e9)
+                        )
+                    playback.played += duration
+                    await self._release_played_words(playback)
 
         #
         # Video handling

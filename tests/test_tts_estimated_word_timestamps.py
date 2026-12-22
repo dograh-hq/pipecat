@@ -29,6 +29,8 @@ from pipecat.processors.aggregators.llm_context import LLMContext
 from pipecat.processors.aggregators.llm_response_universal import (
     LLMContextAggregatorPair,
 )
+from pipecat.services.settings import TTSSettings
+from pipecat.services.tts_service import TTSService
 from pipecat.tests.mock_tts_service import MockTTSService
 from pipecat.tests.utils import WaitUntilFrame, run_test
 from pipecat.transports.base_output import BaseOutputTransport
@@ -345,4 +347,171 @@ async def test_no_audio_produces_no_words():
     service = SilentService(sample_rate=16000, estimate_word_timestamps=True)
     output = Output()
     await run_test(Pipeline([service, output]), frames_to_send=[TTSSpeakFrame("No audio")])
+    assert not output.words
+
+
+@pytest.mark.parametrize(
+    "punctuation", [";", "…", "؟", "。", "；", "!”", '?"', "।»", "。）", "،", ","]
+)
+def test_pause_after_multilingual_punctuation_and_closing_delimiters(punctuation):
+    assert estimate_word_end_times(["a" + punctuation, "b"], 3.5) == pytest.approx([2.5, 3.5])
+
+
+@pytest.mark.asyncio
+async def test_native_then_untimed_requests_within_one_context():
+    class MixedTiming(MockTTSService):
+        async def run_tts(self, text, context_id):
+            if text.startswith("Native"):
+                await self.add_word_timestamps([("Native", 0.0)], context_id)
+            yield audio(100, context_id)
+
+    service = MixedTiming(sample_rate=16000, estimate_word_timestamps=True)
+    frames, _ = await run_test(
+        service,
+        frames_to_send=[
+            LLMFullResponseStartFrame(),
+            AggregatedTextFrame("Native", TextType.SENTENCE),
+            AggregatedTextFrame("One two", TextType.SENTENCE),
+            LLMFullResponseEndFrame(),
+        ],
+    )
+    words = [f for f in frames if isinstance(f, TTSTextFrame)]
+    assert [f.text for f in words] == ["Native", "One", "two"]
+    assert words[0].estimated_word_end is None
+    assert [f.estimated_word_end for f in words[1:]] == pytest.approx([0.15, 0.2])
+    assert [f.pts for f in frames if isinstance(f, (TTSStoppedFrame, LLMFullResponseEndFrame))] == [
+        words[-1].pts,
+        words[-1].pts,
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("send_boundaries", [False, True])
+async def test_provider_managed_context_with_implicit_boundaries(send_boundaries):
+    class BareService(TTSService):
+        async def run_tts(self, text, context_id):
+            await self.create_audio_context(context_id)
+            if send_boundaries:
+                yield TTSStartedFrame()
+            yield audio(100, context_id)
+
+        async def on_turn_context_completed(self):
+            if send_boundaries and (context_id := self.get_active_audio_context_id()):
+                await self.append_to_audio_context(context_id, TTSStoppedFrame())
+            await super().on_turn_context_completed()
+
+    service = BareService(
+        sample_rate=16000,
+        estimate_word_timestamps=True,
+        settings=TTSSettings(model=None, voice=None, language=None),
+    )
+    output = Output()
+    frames, _ = await run_test(
+        Pipeline([service, output]), frames_to_send=[TTSSpeakFrame("One two")]
+    )
+    assert [
+        type(f) for f in frames if isinstance(f, (TTSStartedFrame, TTSTextFrame, TTSStoppedFrame))
+    ] == [TTSStartedFrame, TTSTextFrame, TTSTextFrame, TTSStoppedFrame]
+    assert [(ms, word.text) for ms, word in output.words] == [(60, "One"), (100, "two")]
+
+
+@pytest.mark.asyncio
+async def test_streaming_custom_before_audio_and_then_inline_request():
+    class CustomFirst(MockTTSService):
+        async def run_tts(self, text, context_id):
+            if text.startswith("Special"):
+                yield None
+            else:
+                # Custom audio arrives after its text, before the inline audio.
+                await self.append_to_audio_context(context_id, audio(100, context_id))
+                yield audio(100, context_id)
+
+    service = CustomFirst(sample_rate=16000, estimate_word_timestamps=True)
+    frames, _ = await run_test(
+        service,
+        frames_to_send=[
+            LLMFullResponseStartFrame(),
+            AggregatedTextFrame("Special", "custom"),
+            AggregatedTextFrame("One two", TextType.SENTENCE),
+            LLMFullResponseEndFrame(),
+        ],
+    )
+    words = [f for f in frames if isinstance(f, TTSTextFrame)]
+    assert [f.text for f in words] == ["Special", "One", "two"]
+    assert [f.estimated_word_end for f in words[1:]] == pytest.approx([0.15, 0.2])
+
+
+@pytest.mark.asyncio
+async def test_transport_that_suppresses_written_audio_still_releases_words():
+    class SuppressAudio(Output):
+        unwritten_audio_is_failure = False
+
+        async def write_frame(self, frame):
+            await super().write_frame(frame)
+            return not isinstance(frame, TTSAudioRawFrame)
+
+    service = StreamingService(sample_rate=16000, estimate_word_timestamps=True)
+    output = SuppressAudio()
+    frames, _ = await run_test(
+        Pipeline([service, output]), frames_to_send=[TTSSpeakFrame("One two")]
+    )
+    assert not any(isinstance(f, TTSAudioRawFrame) for f in frames)
+    assert [(ms, word.text) for ms, word in output.words] == [(160, "One"), (300, "two")]
+
+
+@pytest.mark.asyncio
+async def test_audio_only_transport_preserves_spoken_text_for_the_assistant():
+    class AudioOnly(Output):
+        async def write_frame(self, frame):
+            if not isinstance(frame, TTSAudioRawFrame):
+                return False
+            return await super().write_frame(frame)
+
+    service = StreamingService(sample_rate=16000, estimate_word_timestamps=True)
+    output = AudioOnly()
+    await run_test(Pipeline([service, output]), frames_to_send=[TTSSpeakFrame("One two")])
+    assert [word.text for _, word in output.words] == ["One", "two"]
+
+
+@pytest.mark.asyncio
+async def test_skipped_frames_remain_between_streamed_sentences():
+    service = StreamingService(
+        sample_rate=16000, estimate_word_timestamps=True, skip_text_types=["code"]
+    )
+    output = Output()
+    frames, _ = await run_test(
+        Pipeline([service, output]),
+        frames_to_send=[
+            LLMFullResponseStartFrame(),
+            AggregatedTextFrame("One two", TextType.SENTENCE),
+            AggregatedTextFrame("some code", "code"),
+            AggregatedTextFrame("red fox", TextType.SENTENCE),
+            LLMFullResponseEndFrame(),
+        ],
+    )
+    assert [
+        f.text
+        for f in frames
+        if isinstance(f, TTSTextFrame)
+        or (isinstance(f, AggregatedTextFrame) and f.text_type == "code")
+    ] == ["One", "two", "some code", "red", "fox"]
+    assert isinstance(
+        next(f for f in reversed(frames) if isinstance(f, (TTSTextFrame, LLMFullResponseEndFrame))),
+        LLMFullResponseEndFrame,
+    )
+
+
+@pytest.mark.asyncio
+async def test_unusable_transport_does_not_forward_pending_words():
+    class Disconnected(Output):
+        async def write_frame(self, frame):
+            if isinstance(frame, TTSTextFrame):
+                await self.set_usable(False)
+                return False
+            return await super().write_frame(frame)
+
+    service = StreamingService(sample_rate=16000, estimate_word_timestamps=True)
+    output = Disconnected()
+    await run_test(Pipeline([service, output]), frames_to_send=[TTSSpeakFrame("One two")])
+    assert not output.is_usable
     assert not output.words

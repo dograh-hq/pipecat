@@ -126,7 +126,7 @@ class TTSContext:
         speaker: The speaker of the text being spoken in this context, for a
             service that voices several speakers.
         synthesis_failed: Whether synthesis reported an error for this context.
-        uses_native_timing: Whether this context received any provider timings.
+        uses_native_timing: Whether the latest request used provider timings.
     """
 
     append_to_context: bool = True
@@ -153,6 +153,7 @@ class _AudioContextPlayback:
     received_audio: bool = False
     audio_seconds: float = 0
     timed_seconds: float = 0
+    native_timing: bool = False
     sentences: list[TTSTextFrame] = field(default_factory=list)
     stop_frame_due: bool = False
     # TTSTextFrames, and any frames queued behind them that arrived before audio,
@@ -2223,6 +2224,9 @@ class TTSService(AIService):
                 await self.append_to_audio_context(
                     context_id, _SentenceToTime(frame, self._is_yielding_frames_synchronously)
                 )
+                # The sequencer must keep skipped text behind this sentence until
+                # the audio queue has emitted the words.
+                return
             else:
                 await self.append_to_audio_context(context_id, frame)
         else:
@@ -2230,7 +2234,7 @@ class TTSService(AIService):
         # TTSTextFrame is queued; mark the spoken slot complete so any skipped
         # frames (e.g. code blocks) waiting behind it can be flushed in order.
         await self._push_sequencer_frames(
-            self._aggregated_frame_sequencer.complete_spoken_slot(), context_id
+            self._aggregated_frame_sequencer.complete_spoken_slot(src_frame.id), context_id
         )
 
     async def _stream_audio_frames_from_iterator(
@@ -2358,6 +2362,8 @@ class TTSService(AIService):
         """Whether a frame waits for the context's first audio before being pushed."""
         if playback.received_audio or isinstance(item, (TTSAudioRawFrame, TTSStoppedFrame)):
             return False
+        if isinstance(item, TTSStartedFrame) and self._estimates_word_timestamps:
+            return False
         # Spoken text is queued as soon as it is sent for synthesis, often
         # before its audio, and only belongs in the context once audio shows it
         # was spoken. Frames queued behind it wait too, so they keep their order.
@@ -2366,6 +2372,8 @@ class TTSService(AIService):
     async def _push_held_frames(self, playback: _AudioContextPlayback):
         """Push the frames held back until the context's first audio."""
         for frame in playback.held_frames:
+            if isinstance(frame, TTSTextFrame) and self._estimates_word_timestamps:
+                playback.timed_seconds = playback.audio_seconds
             await self.push_frame(frame)
         playback.held_frames.clear()
 
@@ -2468,12 +2476,14 @@ class TTSService(AIService):
         self, context_id: str, item: Frame | WordTimestamp, playback: _AudioContextPlayback
     ):
         """Push one item of the playing audio context."""
+        if self._estimates_word_timestamps and isinstance(item, (TTSStartedFrame, TTSStoppedFrame)):
+            item.context_id = item.context_id or context_id
         # Some services only supply native timing on certain requests.
-        if isinstance(item, WordTimestamp) or (
-            isinstance(item, TTSTextFrame) and item.pts is not None
+        if self._estimates_word_timestamps and (
+            isinstance(item, WordTimestamp)
+            or (isinstance(item, TTSTextFrame) and item.pts is not None)
         ):
-            if context := self._tts_contexts.get(context_id):
-                context.uses_native_timing = True
+            playback.native_timing = True
         if isinstance(item, WordTimestamp):
             # Route word timestamps through _add_word_timestamps so they are
             # processed in playback order alongside audio frames.
@@ -2493,6 +2503,11 @@ class TTSService(AIService):
         else:
             if isinstance(item, TTSAudioRawFrame):
                 if self._estimates_word_timestamps:
+                    # A provider can create its own context without sending start/stop frames.
+                    if not playback.stop_frame_due:
+                        await self._push_audio_context_item(
+                            context_id, TTSStartedFrame(context_id), playback
+                        )
                     # Measure the source samples before resampling buffers a filter tail.
                     playback.audio_seconds += item.num_frames / item.sample_rate
                 await self._resample_context_audio(context_id, item, playback)
@@ -2507,6 +2522,8 @@ class TTSService(AIService):
                 # An inline custom segment owns the audio before its text too.
                 playback.timed_seconds = playback.audio_seconds
             elif isinstance(item, TTSStartedFrame):
+                if playback.stop_frame_due and self._estimates_word_timestamps:
+                    return
                 item.estimate_word_timestamps = self._estimates_word_timestamps
                 playback.stop_frame_due = self._push_stop_frames or item.estimate_word_timestamps
                 # Stamp appropriate append_to_context value onto every
@@ -2536,27 +2553,43 @@ class TTSService(AIService):
         duration = playback.audio_seconds - offset
         playback.timed_seconds = playback.audio_seconds
         context = self._tts_contexts.get(context_id)
-        if duration <= 0 or not context or context.uses_native_timing or context.synthesis_failed:
+        if not context:
             return
-        tokens = [(frame, word) for frame in frames for word in frame.text.split()]
-        ends = estimate_word_end_times([text for _, text in tokens], duration)
+        # Native timing applies to this request or shared flush only.
+        context.uses_native_timing, playback.native_timing = playback.native_timing, False
+        if duration <= 0 or context.synthesis_failed:
+            return
+        if context.uses_native_timing:
+            for source in frames:
+                await self._push_word_frames(
+                    self._aggregated_frame_sequencer.complete_spoken_slot(source.segment_id)
+                )
+            return
+        sentences = [frame.text.split() for frame in frames]
+        ends = estimate_word_end_times([text for words in sentences for text in words], duration)
         logger.debug(
             f"{self}: estimated {len(ends)} word ends over {duration:.3f}s for {context_id}"
         )
-        for (source, text), end in zip(tokens, ends, strict=True):
-            word = replace(
-                source,
-                text=text,
-                text_type=TextType.WORD,
-                raw_text=None,
-                estimated_word_end=offset + end,
-            )
-            word.will_be_spoken = True
-            word.append_to_context = source.append_to_context
-            word.interruptible = source.interruptible
-            word.metadata = source.metadata.copy()
-            word.pts = self._word_timestamp_tracker.pts(offset + end)
-            await self.push_frame(word)
+        boundaries = iter(ends)
+        for source, words in zip(frames, sentences, strict=True):
+            for text in words:
+                end = offset + next(boundaries)
+                word = replace(
+                    source,
+                    text=text,
+                    text_type=TextType.WORD,
+                    raw_text=None,
+                    estimated_word_end=end,
+                )
+                word.will_be_spoken = True
+                word.append_to_context = source.append_to_context
+                word.interruptible = source.interruptible
+                word.metadata = source.metadata.copy()
+                word.pts = self._word_timestamp_tracker.pts(end)
+                await self._push_word_frames([word])
+            for skipped in self._aggregated_frame_sequencer.complete_spoken_slot(source.segment_id):
+                skipped.pts = self._word_timestamp_tracker.last_pts
+                await self.push_frame(skipped)
         self._word_timestamp_tracker.end_word(playback.audio_seconds)
 
     async def _resample_context_audio(
@@ -2602,11 +2635,14 @@ class TTSService(AIService):
         await self._push_resampler_tail(context_id, playback)
         # Words the provider never timed come before the stop frame.
         await self._release_held_frames_without_audio(context_id, playback)
-        await self._apply_force_complete(context_id, playback.received_audio)
         if playback.sentences:
             await self._push_estimated_words(context_id, playback)
+        await self._apply_force_complete(context_id, playback.received_audio)
         if playback.stop_frame_due:
-            await self.push_frame(TTSStoppedFrame(context_id=context_id))
+            stop = TTSStoppedFrame(context_id=context_id)
+            if self._estimates_word_timestamps:
+                stop.pts = self._word_timestamp_tracker.last_pts
+            await self.push_frame(stop)
         await self.reset_word_timestamps()
         await self._record_context_audio_outcome(context_id, playback.received_audio)
 
