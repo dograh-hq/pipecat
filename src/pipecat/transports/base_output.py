@@ -16,6 +16,7 @@ import time
 from collections import deque
 from collections.abc import AsyncGenerator, Mapping
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
 from typing import Any
 
 from loguru import logger
@@ -26,6 +27,7 @@ from pipecat.audio.mixers.base_audio_mixer import BaseAudioMixer
 from pipecat.audio.resamplers.base_audio_resampler import BaseAudioResampler
 from pipecat.audio.utils import create_stream_resampler, is_silence, scale_audio
 from pipecat.frames.frames import (
+    AggregatedTextFrame,
     AssistantImageRawFrame,
     BotSpeakingFrame,
     BotStartedSpeakingFrame,
@@ -38,6 +40,7 @@ from pipecat.frames.frames import (
     HeartbeatFrame,
     InputFrame,
     InterruptionFrame,
+    LLMFullResponseEndFrame,
     MixerControlFrame,
     OutputAudioRawFrame,
     OutputDTMFFrame,
@@ -52,7 +55,9 @@ from pipecat.frames.frames import (
     StartFrame,
     SystemFrame,
     TTSAudioRawFrame,
+    TTSStartedFrame,
     TTSStoppedFrame,
+    TTSTextFrame,
     VolumeFrame,
     VolumeGainFrame,
 )
@@ -69,6 +74,18 @@ BOT_VAD_STOP_SECS = 0.35
 # The default of TransportParams.bot_vad_stop_secs, which replaces this constant
 # here. Kept because upstream modules such as the Tavus transport import it.
 BOT_VAD_STOP_FALLBACK_SECS = 3
+
+
+@dataclass
+class _WordPlayback:
+    """Estimated words wait for the corresponding PCM to be written."""
+
+    start: TTSStartedFrame
+    words: deque[tuple[float, AggregatedTextFrame]] = field(default_factory=deque)
+    last_word_end: float = 0
+    last_word_pts: int | None = None
+    played: float = 0
+    origin_ns: int | None = None
 
 
 class BaseOutputTransport(FrameProcessor):
@@ -660,6 +677,11 @@ class BaseOutputTransport(FrameProcessor):
             self._audio_buffer_cls: type[OutputAudioRawFrame] = OutputAudioRawFrame
             self._audio_buffer_channels = params.audio_out_channels
 
+            # Synthesis can be several contexts ahead. Only the audio task
+            # knows which context the re-chunked PCM belongs to.
+            self._word_playbacks: dict[str, _WordPlayback] = {}
+            self._playing: list[_WordPlayback] = []
+
             # Resamples incoming audio to the output sample rate, created when
             # audio first arrives at another rate.
             self._resampler: BaseAudioResampler | None = None
@@ -815,6 +837,10 @@ class BaseOutputTransport(FrameProcessor):
             # the background audio (made worse by telephony serializers that
             # clear the playout buffer on interruptions).
             self._audio_queue.reset()
+            self._word_playbacks = {
+                key: p for key, p in self._word_playbacks.items() if not p.start.interruptible
+            }
+            self._playing = [p for p in self._playing if not p.start.interruptible]
             # The same goes for the audio still waiting to fill a chunk.
             self._audio_runs = deque((audio, flag) for audio, flag in self._audio_runs if flag)
 
@@ -896,6 +922,34 @@ class BaseOutputTransport(FrameProcessor):
             Args:
                 frame: The frame with timing information to handle.
             """
+            if isinstance(frame, LLMFullResponseEndFrame) and frame.sync_with_audio:
+                await self.handle_sync_frame(frame)
+                return
+            if (
+                isinstance(frame, TTSTextFrame)
+                and frame.estimated_word_end is not None
+                and frame.context_id
+            ):
+                if not self._params.audio_out_enabled:
+                    await self.handle_sync_frame(frame)
+                    return
+                # A clock timer can run ahead of stalled or queued audio. The
+                # audio task releases these words, including late estimates.
+                if playback := self._word_playbacks.get(frame.context_id):
+                    playback.last_word_end = frame.estimated_word_end
+                    playback.last_word_pts = frame.pts
+                    playback.words.append((frame.estimated_word_end, frame))
+                return
+            if (
+                isinstance(frame, AggregatedTextFrame)
+                and frame.skip_tts
+                and frame.context_id
+                and (playback := self._word_playbacks.get(frame.context_id))
+                and frame.pts == playback.last_word_pts
+            ):
+                # Skipped text shares the preceding word's position in its own context.
+                playback.words.append((playback.last_word_end, frame))
+                return
             await self._clock_queue.put((frame.pts, next(self._clock_queue_counter), frame))
 
         async def handle_sync_frame(self, frame: Frame):
@@ -904,6 +958,13 @@ class BaseOutputTransport(FrameProcessor):
             Args:
                 frame: The frame to handle synchronously.
             """
+            if (
+                isinstance(frame, TTSStartedFrame)
+                and frame.estimate_word_timestamps
+                and frame.context_id
+                and self._params.audio_out_enabled
+            ):
+                self._word_playbacks[frame.context_id] = _WordPlayback(frame)
             await self._audio_queue.put(frame)
 
         async def handle_tts_stopped(self, frame: TTSStoppedFrame):
@@ -1104,6 +1165,25 @@ class BaseOutputTransport(FrameProcessor):
             elif isinstance(frame, SpeechOutputAudioRawFrame):
                 await self._maybe_bot_currently_speaking(frame)
 
+        async def _release_played_words(self, playback: _WordPlayback):
+            """Push completed words, including when estimates arrive after the last write."""
+            while playback.words:
+                end, word = playback.words[0]
+                if end > playback.played + 1e-6:
+                    break
+                if playback.origin_ns is not None:
+                    word.pts = playback.origin_ns + round(end * 1e9)
+                # Audio-only transports return False for unsupported text. As in
+                # the clock queue, the audio write determines spoken delivery.
+                await self._write_frame(word)
+                if not self._transport.is_usable:
+                    return
+                playback.words.popleft()
+                # An interruption can discard this context during the write.
+                if not word.context_id or self._word_playbacks.get(word.context_id) is not playback:
+                    return
+                await self._transport.push_frame(word)
+
         async def _handle_frame(self, frame: Frame):
             """Handle various frame types with appropriate processing.
 
@@ -1116,7 +1196,19 @@ class BaseOutputTransport(FrameProcessor):
                 await self._set_video_image(frame)
             elif isinstance(frame, SpriteFrame):
                 await self._set_video_images(frame.images)
+            elif isinstance(frame, TTSStartedFrame):
+                if frame.context_id and (playback := self._word_playbacks.get(frame.context_id)):
+                    self._playing.append(playback)
+                elif self._playing:
+                    # Direct recordings can nest inside synthesized speech.
+                    self._playing.append(_WordPlayback(frame))
+                await self._write_frame(frame)
             elif isinstance(frame, TTSStoppedFrame):
+                if self._playing and self._playing[-1].start.context_id == frame.context_id:
+                    playback = self._playing.pop()
+                    await self._release_played_words(playback)
+                    if frame.context_id:
+                        self._word_playbacks.pop(frame.context_id, None)
                 await self._write_frame(frame)
                 # We will only trigger bot stopped speaking based on the TTSStoppedFrame,
                 # if we have received audio from TTS
@@ -1298,11 +1390,16 @@ class BaseOutputTransport(FrameProcessor):
                 # If we are not able to write to the transport we shouldn't
                 # push downstream.
                 push_downstream = True
+                audio_written = False
 
                 # Try to send audio to the transport.
                 try:
                     if isinstance(frame, OutputAudioRawFrame):
                         push_downstream = await self._write_frame(frame)
+                        audio_written = push_downstream or (
+                            not self._transport.unwritten_audio_is_failure
+                            and self._transport.is_usable
+                        )
                 except Exception as e:
                     logger.error(f"{self} Error writing {frame} to transport: {e}")
                     push_downstream = False
@@ -1357,6 +1454,15 @@ class BaseOutputTransport(FrameProcessor):
                 # downstream in case anyone else needs it.
                 if push_downstream:
                     await self._transport.push_frame(frame)
+                if audio_written and isinstance(frame, TTSAudioRawFrame) and self._playing:
+                    playback = self._playing[-1]
+                    duration = len(frame.audio) / (2 * frame.num_channels * frame.sample_rate)
+                    if playback.origin_ns is None:
+                        playback.origin_ns = max(
+                            0, self._transport.get_clock().get_time() - round(duration * 1e9)
+                        )
+                    playback.played += duration
+                    await self._release_played_words(playback)
 
         #
         # Video handling

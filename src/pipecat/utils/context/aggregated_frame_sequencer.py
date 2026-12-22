@@ -602,22 +602,24 @@ class AggregatedFrameSequencer:
 
         return frames
 
-    def complete_spoken_slot(self) -> list[Frame]:
-        """Mark the first pending spoken slot complete and flush unblocked skipped frames.
+    def complete_spoken_slot(self, segment_id: int | None = None) -> list[Frame]:
+        """Complete a spoken slot and flush skipped frames that it unblocks.
 
-        Used by push_text_frames=True services: non-streaming callers invoke this
-        directly after appending the unit's TTSTextFrame to the audio context;
-        :meth:`_promote` calls it internally for a streaming (no-tracker) sentence,
-        immediately on promotion. Only ever targets a build_tracker=False slot (a
-        word-timestamp slot completes via :meth:`process_word` instead), so "first
-        pending" is always the caller's own slot even with multiple contexts in
-        flight — such slots complete synchronously, one at a time, in the same
-        call chain that registers them.
+        Args:
+            segment_id: ID of the source frame when several requests may be
+                awaiting audio. Synchronous callers complete the first pending slot.
 
         Returns:
-            AggregatedTextFrame(s) that are now unblocked and should be pushed.
+            AggregatedTextFrames that are now unblocked.
         """
-        slot = next((s for s in self._slots if s.spoken and not s.complete), None)
+        slot = next(
+            (
+                s
+                for s in self._slots
+                if s.spoken and not s.complete and (segment_id is None or s.frame.id == segment_id)
+            ),
+            None,
+        )
         if slot:
             slot.complete = True
         return self.flush()
