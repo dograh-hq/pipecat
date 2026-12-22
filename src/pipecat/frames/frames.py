@@ -2892,9 +2892,12 @@ class LLMFullResponseEndFrame(ControlFrame):
 
     Parameters:
         skip_tts: Whether the response should be skipped by the TTS service.
+        sync_with_audio: Queue the response end behind its audio when the final
+            word's PTS is an estimate and playback determines delivery.
     """
 
     skip_tts: bool | None = field(init=False)
+    sync_with_audio: bool = field(default=False, kw_only=True)
 
     def __post_init__(self):
         super().__post_init__()

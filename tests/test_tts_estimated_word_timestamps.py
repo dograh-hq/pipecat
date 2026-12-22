@@ -377,6 +377,7 @@ async def test_native_then_untimed_requests_within_one_context():
     )
     words = [f for f in frames if isinstance(f, TTSTextFrame)]
     assert [f.text for f in words] == ["Native", "One", "two"]
+    assert next(f for f in frames if isinstance(f, LLMFullResponseEndFrame)).sync_with_audio
     assert words[0].estimated_word_end is None
     assert [f.estimated_word_end for f in words[1:]] == pytest.approx([0.15, 0.2])
     assert [f.pts for f in frames if isinstance(f, (TTSStoppedFrame, LLMFullResponseEndFrame))] == [
@@ -515,3 +516,58 @@ async def test_unusable_transport_does_not_forward_pending_words():
     await run_test(Pipeline([service, output]), frames_to_send=[TTSSpeakFrame("One two")])
     assert not output.is_usable
     assert not output.words
+
+
+@pytest.mark.asyncio
+async def test_native_timing_orders_skipped_text_on_the_provider_clock():
+    class NativeFlush(StreamingService):
+        async def flush_audio(self, context_id=None):
+            await self.add_word_timestamps([("One", 0.0), ("two", 0.12)], context_id)
+            await super().flush_audio(context_id)
+
+    service = NativeFlush(
+        sample_rate=16000, estimate_word_timestamps=True, skip_text_types=["code"]
+    )
+    output = Output()
+    frames, _ = await run_test(
+        Pipeline([service, output]),
+        frames_to_send=[
+            LLMFullResponseStartFrame(),
+            AggregatedTextFrame("One two", TextType.SENTENCE),
+            AggregatedTextFrame("some code", "code"),
+            LLMFullResponseEndFrame(),
+        ],
+    )
+    text = [
+        f
+        for f in frames
+        if isinstance(f, TTSTextFrame)
+        or (isinstance(f, AggregatedTextFrame) and f.text_type == "code")
+    ]
+    assert [f.text for f in text] == ["One", "two", "some code"]
+    assert text[2].pts == text[1].pts
+    assert text[1].pts - text[0].pts == 120_000_000
+    assert not next(f for f in frames if isinstance(f, LLMFullResponseEndFrame)).sync_with_audio
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("interrupt", [False, True])
+async def test_standalone_estimates_do_not_route_a_later_response_to_audio(interrupt):
+    service = MockTTSService(
+        sample_rate=16000, estimate_word_timestamps=True, mock_audio_duration_ms=100, frame_delay=0
+    )
+    output = Output()
+    output.block_after = 60 if interrupt else None
+    frames, _ = await run_test(
+        Pipeline([service, output]),
+        frames_to_send=[
+            TTSSpeakFrame("One two"),
+            WaitUntilFrame(lambda: len(output.words) == (1 if interrupt else 2)),
+            *([InterruptionFrame()] if interrupt else []),
+            LLMFullResponseStartFrame(),
+            LLMFullResponseEndFrame(),
+        ],
+    )
+    end = next(f for f in frames if isinstance(f, LLMFullResponseEndFrame))
+    assert not end.sync_with_audio
+    assert end.pts is None

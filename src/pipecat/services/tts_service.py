@@ -447,6 +447,7 @@ class TTSService(AIService):
         # Turns provider word times into the PTS of word frames, and gives
         # TTSStoppedFrame and LLMFullResponseEndFrame the PTS of the last word.
         self._word_timestamp_tracker = WordTimestampTracker()
+        self._reply_ends_with_estimate = False
         self._reuse_context_id_within_turn: bool = reuse_context_id_within_turn
 
         # Shared by the sentences of the current turn, so they form one audio
@@ -2335,6 +2336,7 @@ class TTSService(AIService):
                 # The sequencer stamps every word frame it builds.
                 assert f.pts is not None
                 self._word_timestamp_tracker.last_pts = f.pts
+                self._reply_ends_with_estimate = f.estimated_word_end is not None
             await self.push_frame(f)
 
     async def _apply_force_complete(self, context_id: str, received_audio: bool):
@@ -2436,10 +2438,12 @@ class TTSService(AIService):
         """Send a reply's end frame after its words, or behind its start frame if it timed none."""
         if isinstance(frame, LLMFullResponseStartFrame):
             self._word_timestamp_tracker.start_reply()
+            self._reply_ends_with_estimate = False
         elif isinstance(frame, LLMFullResponseEndFrame) and (
             not self._push_text_frames or self._estimates_word_timestamps
         ):
             frame.pts = self._word_timestamp_tracker.reply_last_pts
+            frame.sync_with_audio = frame.pts is not None and self._reply_ends_with_estimate
 
     async def _handle_audio_context(self, context_id: str):
         """Push an audio context's items in order until it ends or goes quiet."""
@@ -2521,6 +2525,14 @@ class TTSService(AIService):
             elif isinstance(item, TTSTextFrame) and self._estimates_word_timestamps:
                 # An inline custom segment owns the audio before its text too.
                 playback.timed_seconds = playback.audio_seconds
+            elif (
+                isinstance(item, AggregatedTextFrame)
+                and item.skip_tts
+                and playback.timed_seconds
+                and item.pts is None
+            ):
+                # A skipped segment may arrive after its spoken slot already completed.
+                item.pts = self._word_timestamp_tracker.last_pts
             elif isinstance(item, TTSStartedFrame):
                 if playback.stop_frame_due and self._estimates_word_timestamps:
                     return
@@ -2561,9 +2573,7 @@ class TTSService(AIService):
             return
         if context.uses_native_timing:
             for source in frames:
-                await self._push_word_frames(
-                    self._aggregated_frame_sequencer.complete_spoken_slot(source.segment_id)
-                )
+                await self._complete_timed_slot(source)
             return
         sentences = [frame.text.split() for frame in frames]
         ends = estimate_word_end_times([text for words in sentences for text in words], duration)
@@ -2587,10 +2597,14 @@ class TTSService(AIService):
                 word.metadata = source.metadata.copy()
                 word.pts = self._word_timestamp_tracker.pts(end)
                 await self._push_word_frames([word])
-            for skipped in self._aggregated_frame_sequencer.complete_spoken_slot(source.segment_id):
-                skipped.pts = self._word_timestamp_tracker.last_pts
-                await self.push_frame(skipped)
+            await self._complete_timed_slot(source)
         self._word_timestamp_tracker.end_word(playback.audio_seconds)
+
+    async def _complete_timed_slot(self, source: TTSTextFrame):
+        """Keep skipped text behind the word that unblocked it on either playback queue."""
+        for skipped in self._aggregated_frame_sequencer.complete_spoken_slot(source.segment_id):
+            skipped.pts = self._word_timestamp_tracker.last_pts
+            await self.push_frame(skipped)
 
     async def _resample_context_audio(
         self, context_id: str, frame: TTSAudioRawFrame, playback: _AudioContextPlayback

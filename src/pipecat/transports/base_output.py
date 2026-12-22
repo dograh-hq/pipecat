@@ -83,6 +83,7 @@ class _WordPlayback:
     start: TTSStartedFrame
     words: deque[tuple[float, AggregatedTextFrame]] = field(default_factory=deque)
     last_word_end: float = 0
+    last_word_pts: int | None = None
     played: float = 0
     origin_ns: int | None = None
 
@@ -680,7 +681,6 @@ class BaseOutputTransport(FrameProcessor):
             # knows which context the re-chunked PCM belongs to.
             self._word_playbacks: dict[str, _WordPlayback] = {}
             self._playing: list[_WordPlayback] = []
-            self._last_estimated_pts: int | None = None
 
             # Resamples incoming audio to the output sample rate, created when
             # audio first arrives at another rate.
@@ -922,10 +922,7 @@ class BaseOutputTransport(FrameProcessor):
             Args:
                 frame: The frame with timing information to handle.
             """
-            if isinstance(frame, LLMFullResponseEndFrame) and frame.pts == self._last_estimated_pts:
-                # This response ends with an estimated word. Its PTS is useful
-                # metadata, but the audio queue determines when it has played.
-                self._last_estimated_pts = None
+            if isinstance(frame, LLMFullResponseEndFrame) and frame.sync_with_audio:
                 await self.handle_sync_frame(frame)
                 return
             if (
@@ -933,7 +930,6 @@ class BaseOutputTransport(FrameProcessor):
                 and frame.estimated_word_end is not None
                 and frame.context_id
             ):
-                self._last_estimated_pts = frame.pts
                 if not self._params.audio_out_enabled:
                     await self.handle_sync_frame(frame)
                     return
@@ -941,19 +937,18 @@ class BaseOutputTransport(FrameProcessor):
                 # audio task releases these words, including late estimates.
                 if playback := self._word_playbacks.get(frame.context_id):
                     playback.last_word_end = frame.estimated_word_end
+                    playback.last_word_pts = frame.pts
                     playback.words.append((frame.estimated_word_end, frame))
                 return
             if (
                 isinstance(frame, AggregatedTextFrame)
                 and frame.skip_tts
                 and frame.context_id
-                and frame.pts == self._last_estimated_pts
+                and (playback := self._word_playbacks.get(frame.context_id))
+                and frame.pts == playback.last_word_pts
             ):
-                # Skipped text shares the preceding word's position in the stream.
-                if playback := self._word_playbacks.get(frame.context_id):
-                    playback.words.append((playback.last_word_end, frame))
-                else:
-                    await self.handle_sync_frame(frame)
+                # Skipped text shares the preceding word's position in its own context.
+                playback.words.append((playback.last_word_end, frame))
                 return
             await self._clock_queue.put((frame.pts, next(self._clock_queue_counter), frame))
 
