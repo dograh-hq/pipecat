@@ -16,9 +16,20 @@ import pytest
 from loguru import logger
 from starlette.websockets import WebSocketDisconnect, WebSocketState
 
-from pipecat.frames.frames import Frame, InputAudioRawFrame, OutputAudioRawFrame, TextFrame
+from pipecat.frames.frames import (
+    Frame,
+    InputAudioRawFrame,
+    InterruptionFrame,
+    OutputAudioRawFrame,
+    TextFrame,
+    TTSAudioRawFrame,
+    TTSStartedFrame,
+    TTSStoppedFrame,
+    TTSTextFrame,
+)
 from pipecat.serializers.base_serializer import FrameSerializer
 from pipecat.serializers.protobuf import ProtobufFrameSerializer
+from pipecat.tests.utils import WaitUntilFrame, run_test
 from pipecat.transports.websocket.fastapi import (
     FastAPIWebsocketCallbacks,
     FastAPIWebsocketClient,
@@ -426,6 +437,78 @@ async def test_payloads_are_cut_into_fixed_size_packets():
     assert await output.write_frame(TextFrame("hello"))
 
     assert websocket.sent == [b"\x01" * 4, b"\x01\x01\x02\x02"]
+
+
+class _PCMSerializer(_WordSerializer):
+    async def serialize(self, frame: Frame) -> list[str | bytes]:
+        return [frame.audio] if isinstance(frame, OutputAudioRawFrame) else []
+
+    async def confirm_playback(self, send):
+        return await send("checkpoint")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "outcome", ["played", "failed_first", "failed_last", "timeout", "interrupted", "protected"]
+)
+async def test_partial_pcm_packet_is_finalized_before_committing_speech(outcome):
+    class Socket(FakeWebSocket):
+        async def send_bytes(self, data):
+            if outcome == "failed_first" and data == b"a" * 480:
+                raise OSError("first packet failed")
+            if data.startswith(b"a") and data.endswith(b"\x00"):
+                if outcome == "failed_last":
+                    raise OSError("final packet failed")
+                if outcome == "timeout":
+                    await asyncio.Event().wait()
+            await super().send_bytes(data)
+
+    socket = Socket()
+    transport = FastAPIWebsocketTransport(
+        socket,  # pyright: ignore[reportArgumentType]
+        FastAPIWebsocketParams(
+            serializer=_PCMSerializer(),
+            audio_out_enabled=True,
+            audio_out_sample_rate=SAMPLE_RATE,
+            audio_out_10ms_chunks=2,
+            audio_out_end_silence_secs=0,
+            audio_out_sleep_between_failures=0,
+            write_timeout_secs=0.1,
+            fixed_audio_packet_size=480,
+        ),
+    )
+    # Two 320-byte chunks leave 160 bytes pending after one 480-byte packet.
+    frames = [TTSStartedFrame("a"), TTSAudioRawFrame(b"a" * 640, SAMPLE_RATE, 1)]
+    if outcome == "protected":
+        for frame in frames:
+            frame.interruptible = False
+    if outcome in ("interrupted", "protected"):
+        frames.extend([WaitUntilFrame(condition=lambda: bool(socket.sent)), InterruptionFrame()])
+    if outcome != "interrupted":
+        frames.extend(
+            [
+                TTSTextFrame("a", "sentence", context_id="a", requires_playback=True),
+                TTSStoppedFrame("a"),
+            ]
+        )
+    frames.extend(
+        [
+            TTSStartedFrame("b"),
+            TTSAudioRawFrame(b"b" * 320, SAMPLE_RATE, 1),
+            TTSTextFrame("b", "sentence", context_id="b", requires_playback=True),
+            TTSStoppedFrame("b"),
+        ]
+    )
+    down, _ = await run_test(transport.output(), frames_to_send=frames)
+
+    expected = [] if outcome == "failed_first" else [b"a" * 480]
+    played = outcome in ("played", "protected")
+    if played:
+        expected.extend([b"a" * 160 + bytes(320), "checkpoint"])
+    assert socket.sent == expected + [b"b" * 320 + bytes(160), "checkpoint"]
+    assert [f.text for f in down if isinstance(f, TTSTextFrame)] == (
+        ["a", "b"] if played else ["b"]
+    )
 
 
 @pytest.mark.asyncio

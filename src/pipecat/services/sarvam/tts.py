@@ -38,6 +38,7 @@ See https://docs.sarvam.ai/api-reference-docs/text-to-speech/stream for full API
 
 import base64
 import json
+from collections import deque
 from collections.abc import AsyncGenerator
 from dataclasses import dataclass, field
 from enum import StrEnum
@@ -831,6 +832,8 @@ class SarvamTTSService(InterruptibleTTSService):
 
     Settings = SarvamTTSSettings
     _settings: Settings
+    # Sarvam's final event covers the entire flush, potentially several sentences.
+    _defer_text_until_stop = True
 
     @deprecated(
         "`SarvamTTSService.InputParams` is deprecated since 0.0.105 and will be removed in 2.0.0. "
@@ -1118,6 +1121,9 @@ class SarvamTTSService(InterruptibleTTSService):
         self._url = url
         self._websocket_url = f"{url}?model={resolved_model}&send_completion_event=true"
         self._api_key = api_key
+        # Sarvam sends one untagged final per flush. Several speak frames in
+        # the same LLM turn can flush before the first response arrives.
+        self._pending_flush_ids: deque[str] = deque()
 
         self._receive_task = None
 
@@ -1153,12 +1159,24 @@ class SarvamTTSService(InterruptibleTTSService):
 
     async def flush_audio(self, context_id: str | None = None):
         """Flush any pending audio synthesis by sending flush command."""
+        context_id = context_id or self.get_active_audio_context_id()
+        if not self._websocket or not context_id:
+            return
+        self._pending_flush_ids.append(context_id)
         try:
-            if self._websocket:
-                msg = {"type": "flush"}
-                await self._websocket.send(json.dumps(msg))
+            await self._websocket.send(json.dumps({"type": "flush"}))
         except Exception as e:
+            # A failed write leaves it ambiguous which flushes the peer received.
+            await self._disconnect()
             await self.push_error(error_msg=f"Error sending flush to Sarvam: {e}", exception=e)
+
+    async def on_audio_context_completed(self, context_id: str):
+        """Retire a socket whose flush timed out before the next turn can use it."""
+        if context_id in self._pending_flush_ids:
+            # Sarvam does not echo context IDs. A late final on this connection
+            # would close the next utterance, even before its first audio.
+            await self._disconnect()
+        await super().on_audio_context_completed(context_id)
 
     async def _update_settings(self, delta: TTSSettings) -> dict[str, Any]:
         """Apply a settings delta, reconnecting on a model change and resending config otherwise."""
@@ -1208,6 +1226,11 @@ class SarvamTTSService(InterruptibleTTSService):
         if self._websocket:
             self._create_keepalive_task(interval=20)
 
+    async def _close_connection_contexts(self):
+        # Also runs when the receive loop automatically replaces a connection.
+        self._pending_flush_ids.clear()
+        await super()._close_connection_contexts()
+
     async def _disconnect(self):
         """Disconnect from Sarvam WebSocket and clean up tasks."""
         await super()._disconnect()
@@ -1226,6 +1249,7 @@ class SarvamTTSService(InterruptibleTTSService):
             if self._websocket and self._websocket.state is State.OPEN:
                 return
 
+            self._pending_flush_ids.clear()
             ws_additional_headers = {
                 "api-subscription-key": self._api_key,
             }
@@ -1305,7 +1329,13 @@ class SarvamTTSService(InterruptibleTTSService):
         async for message in self._get_websocket():
             if isinstance(message, str):
                 msg = json.loads(message)
-                context_id = self.get_active_audio_context_id()
+                # The next response may already be arriving while the previous
+                # context is still playing. Audio can also precede the first flush.
+                context_id = (
+                    self._pending_flush_ids[0]
+                    if self._pending_flush_ids
+                    else self.get_active_audio_context_id()
+                )
                 if msg.get("type") == "audio":
                     # Check for interruption before processing audio
                     await self.stop_ttfb_metrics()
@@ -1315,16 +1345,21 @@ class SarvamTTSService(InterruptibleTTSService):
                 elif (
                     msg.get("type") == "event" and msg.get("data", {}).get("event_type") == "final"
                 ):
-                    # Synthesis for the active context is complete. Emit the
-                    # TTSStoppedFrame immediately so BotStoppedSpeakingFrame tracks
-                    # the end of audio, instead of waiting on stop_frame_timeout_s.
+                    if not self._pending_flush_ids:
+                        continue
+                    context_id = self._pending_flush_ids.popleft()
+                    if context_id in self._pending_flush_ids:
+                        # More than one flush can belong to the same context.
+                        continue
                     logger.trace(f"TTS final event for context_id={context_id}")
-                    if context_id and self.audio_context_available(context_id):
+                    if self.audio_context_available(context_id):
                         await self.append_to_audio_context(
                             context_id, TTSStoppedFrame(context_id=context_id)
                         )
                         await self.remove_audio_context(context_id)
                 elif msg.get("type") == "error":
+                    if self._pending_flush_ids:
+                        self._pending_flush_ids.popleft()
                     error_msg = msg["data"]["message"]
                     await self.stop_all_metrics()
                     error = f"TTS Error: {error_msg}"
@@ -1351,7 +1386,7 @@ class SarvamTTSService(InterruptibleTTSService):
             msg = {"type": "text", "data": {"text": text}}
             await self._websocket.send(json.dumps(msg))
         else:
-            logger.warning("WebSocket not ready, cannot send text")
+            raise RuntimeError("WebSocket not ready, cannot send text")
 
     @traced_tts
     async def run_tts(self, text: str, context_id: str) -> AsyncGenerator[Frame | None, None]:
@@ -1369,13 +1404,18 @@ class SarvamTTSService(InterruptibleTTSService):
         try:
             if not self._websocket or self._websocket.state is State.CLOSED:
                 await self._connect()
+                if not self._websocket:
+                    # The handshake already reported the failure. End this context
+                    # without entering send recovery on a socket we never opened.
+                    await self._close_connection_contexts()
+                    return
 
             try:
                 await self._send_text(text)
                 await self.start_tts_usage_metrics(text)
             except Exception as e:
                 yield ErrorFrame(error=f"Unknown error occurred: {e}")
-                yield TTSStoppedFrame(context_id=context_id)
+                # Disconnect closes the context without a successful final event.
                 await self._disconnect()
                 await self._connect()
                 return
