@@ -349,7 +349,7 @@ async def test_implicit_flush_retires_the_connection_if_the_active_context_expir
         await service.flush_audio()
         assert ws.sent[-1]["type"] == "flush"
         await wait_until(lambda: not service.has_active_audio_context(), "context timeout")
-        assert ws.state is State.CLOSED
+        await wait_until(lambda: ws.state is State.CLOSED, "connection retired")
 
 
 @pytest.mark.asyncio
