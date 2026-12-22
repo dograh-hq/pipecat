@@ -127,6 +127,7 @@ class TTSContext:
             service that voices several speakers.
         synthesis_failed: Whether synthesis reported an error for this context.
         uses_native_timing: Whether the latest request used provider timings.
+        standalone: Whether a TTSSpeakFrame owns the context independently of any LLM reply.
     """
 
     append_to_context: bool = True
@@ -136,6 +137,15 @@ class TTSContext:
     speaker: TranscriptionSpeaker | None = None
     synthesis_failed: bool = False
     uses_native_timing: bool = False
+    standalone: bool = False
+
+
+@dataclass
+class _ReplyTiming:
+    """Last word of the LLM reply currently playing, excluding independent speech."""
+
+    pts: int | None = None
+    estimated: bool = False
 
 
 @dataclass
@@ -447,7 +457,7 @@ class TTSService(AIService):
         # Turns provider word times into the PTS of word frames, and gives
         # TTSStoppedFrame and LLMFullResponseEndFrame the PTS of the last word.
         self._word_timestamp_tracker = WordTimestampTracker()
-        self._reply_ends_with_estimate = False
+        self._reply_timing: _ReplyTiming | None = None
         self._reuse_context_id_within_turn: bool = reuse_context_id_within_turn
 
         # Shared by the sentences of the current turn, so they form one audio
@@ -1610,6 +1620,7 @@ class TTSService(AIService):
         # Inside an LLM turn, the end of the turn commits the spoken text to the
         # context. Outside one, the speak frame commits it once spoken.
         self._tts_contexts[speak_context_id] = TTSContext(
+            standalone=True,
             append_to_context=frame.append_to_context,
             push_assistant_aggregation=frame.append_to_context and not saved_turn_context_id,
             interruptible=frame.interruptible,
@@ -1675,6 +1686,7 @@ class TTSService(AIService):
             await filter.handle_interruption()
 
         await self._interrupt_audio_contexts()
+        self._reply_timing = None
         self._create_audio_context_task()
         # Uninterruptible speech still open holds frames, even when the reply
         # it was part of never ended to hold them.
@@ -2336,7 +2348,11 @@ class TTSService(AIService):
                 # The sequencer stamps every word frame it builds.
                 assert f.pts is not None
                 self._word_timestamp_tracker.last_pts = f.pts
-                self._reply_ends_with_estimate = f.estimated_word_end is not None
+                if self._reply_timing is not None and f.context_id:
+                    context = self._tts_contexts.get(f.context_id)
+                    if context and not context.standalone:
+                        self._reply_timing.pts = f.pts
+                        self._reply_timing.estimated = f.estimated_word_end is not None
             await self.push_frame(f)
 
     async def _apply_force_complete(self, context_id: str, received_audio: bool):
@@ -2438,12 +2454,15 @@ class TTSService(AIService):
         """Send a reply's end frame after its words, or behind its start frame if it timed none."""
         if isinstance(frame, LLMFullResponseStartFrame):
             self._word_timestamp_tracker.start_reply()
-            self._reply_ends_with_estimate = False
-        elif isinstance(frame, LLMFullResponseEndFrame) and (
-            not self._push_text_frames or self._estimates_word_timestamps
-        ):
-            frame.pts = self._word_timestamp_tracker.reply_last_pts
-            frame.sync_with_audio = frame.pts is not None and self._reply_ends_with_estimate
+            if self._estimates_word_timestamps:
+                self._reply_timing = _ReplyTiming()
+        elif isinstance(frame, LLMFullResponseEndFrame):
+            if self._reply_timing is not None:
+                frame.pts = self._reply_timing.pts
+                frame.sync_with_audio = self._reply_timing.estimated
+                self._reply_timing = None
+            elif not self._push_text_frames:
+                frame.pts = self._word_timestamp_tracker.reply_last_pts
 
     async def _handle_audio_context(self, context_id: str):
         """Push an audio context's items in order until it ends or goes quiet."""

@@ -571,3 +571,30 @@ async def test_standalone_estimates_do_not_route_a_later_response_to_audio(inter
     end = next(f for f in frames if isinstance(f, LLMFullResponseEndFrame))
     assert not end.sync_with_audio
     assert end.pts is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("native_reply", [True, False])
+async def test_standalone_speech_during_a_reply_preserves_its_last_word_timing(native_reply):
+    class MixedTiming(MockTTSService):
+        async def run_tts(self, text, context_id):
+            if (text.strip() == "Reply") == native_reply:
+                await self.add_word_timestamps([(text.strip(), 0.02)], context_id)
+            yield audio(100, context_id)
+
+    service = MixedTiming(sample_rate=16000, estimate_word_timestamps=True)
+    frames, _ = await run_test(
+        service,
+        frames_to_send=[
+            LLMFullResponseStartFrame(),
+            AggregatedTextFrame("Reply", TextType.SENTENCE),
+            TTSSpeakFrame("Aside", append_to_context=False),
+            LLMFullResponseEndFrame(),
+        ],
+    )
+    reply, aside = [f for f in frames if isinstance(f, TTSTextFrame)]
+    assert (reply.text, aside.text) == ("Reply", "Aside")
+    assert reply.context_id != aside.context_id
+    end = next(f for f in frames if isinstance(f, LLMFullResponseEndFrame))
+    assert end.pts == reply.pts
+    assert end.sync_with_audio is (not native_reply)
