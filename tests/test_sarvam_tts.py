@@ -340,6 +340,58 @@ async def test_sarvam_final_after_audio_idle_still_requires_playback(sarvam):
 
 
 @pytest.mark.asyncio
+async def test_implicit_flush_retires_the_connection_if_the_active_context_expires(sarvam):
+    service = SarvamTTSService(api_key="test", stop_frame_timeout_s=0.1)
+    async with _running(service):
+        ws = sarvam.connections[-1]
+        await service.create_audio_context("active")
+        await wait_until(lambda: service.has_active_audio_context(), "active context")
+        await service.flush_audio()
+        assert ws.sent[-1]["type"] == "flush"
+        await wait_until(lambda: not service.has_active_audio_context(), "context timeout")
+        assert ws.state is State.CLOSED
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("completed", [0, 1, 2])
+async def test_overlapping_sarvam_flushes_finish_in_request_order(sarvam, completed):
+    async with _call(sarvam, timeout=0.2) as (worker, socket, output, context):
+        # Speak frames inside one LLM reply can both flush before any audio arrives.
+        await worker.queue_frames(
+            [
+                LLMFullResponseStartFrame(),
+                TTSSpeakFrame("First."),
+                TTSSpeakFrame("Second."),
+                LLMFullResponseEndFrame(),
+            ]
+        )
+        ws = sarvam.connections[-1]
+        await wait_until(
+            lambda: sum(m["type"] == "flush" for m in ws.sent) == 2, "overlapping flushes"
+        )
+        # Both replies can arrive before the playback task advances to the second.
+        for _ in range(completed):
+            ws.reply(_audio(160))
+            ws.reply(_FINAL)
+        for index in range(completed):
+            await wait_until(
+                lambda index=index: (
+                    len(socket.events("checkpoint")) > index
+                    or len(output.of_type(TTSStoppedFrame)) == 2
+                ),
+                "playback checkpoint",
+            )
+            assert len(socket.events("checkpoint")) == index + 1
+            socket.played(socket.events("checkpoint")[index]["name"])
+        await wait_until(lambda: len(output.of_type(TTSStoppedFrame)) == 2, "both contexts ending")
+        assert await worker.flush_pipeline()
+        expected = ["First.", "Second."][:completed]
+        assert [f.text for f in output.of_type(TTSTextFrame)] == expected
+        assert " ".join(m["content"] for m in context.get_messages()) == " ".join(expected)
+        assert ws.state is (State.OPEN if completed == 2 else State.CLOSED)
+
+
+@pytest.mark.asyncio
 async def test_expired_sarvam_final_cannot_end_the_next_turn(sarvam):
     async with _call(sarvam, timeout=0.1) as (worker, socket, output, context):
         previous = await _speak(worker, sarvam, "First response.")
