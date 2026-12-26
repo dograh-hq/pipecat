@@ -12,12 +12,17 @@ configurations and event-driven processing.
 """
 
 import time
-import warnings
 from dataclasses import dataclass
 
 from loguru import logger
 
-from pipecat.audio.utils import create_stream_resampler, interleave_stereo_audio, mix_audio
+from pipecat.audio.recording.base_recording_storage import BaseRecordingStorage
+from pipecat.audio.utils import (
+    create_stream_resampler,
+    interleave_stereo_audio,
+    mix_audio,
+    mix_channels,
+)
 from pipecat.frames.frames import (
     AudioBufferStartRecordingFrame,
     AudioBufferStopRecordingFrame,
@@ -29,10 +34,16 @@ from pipecat.frames.frames import (
     InputAudioRawFrame,
     OutputAudioRawFrame,
     StartFrame,
+    UserMuteStoppedFrame,
     UserStartedSpeakingFrame,
     UserStoppedSpeakingFrame,
 )
 from pipecat.processors.frame_processor import FrameDirection, FrameProcessor, FrameProcessorSetup
+from pipecat.utils.deprecation import warn_deprecated
+from pipecat.utils.errors import ErrorCategory
+
+# How often audio is handed to storage when no buffer_size is given.
+_STORAGE_BUFFER_SECS = 30
 
 # Events superseded by on_user_turn_audio and on_bot_turn_audio.
 _DEPRECATED_TURN_AUDIO_EVENTS = {
@@ -75,7 +86,10 @@ class AudioBufferProcessor(FrameProcessor):
     - on_bot_turn_audio: Triggered when a turn ends, providing a :class:`TurnAudioData` with
       everything the bot said during it
     - on_recording_started: Triggered when recording starts (state transitions to active)
-    - on_recording_stopped: Triggered after recording stops and the final audio has been emitted
+    - on_recording_stopped: Triggered after recording stops and the final audio has been
+      emitted
+    - on_recording_stored: Triggered once a recording is stored, with where it was stored.
+      Only with ``storage``
     - on_user_turn_audio_data: Triggered when the user stops speaking, providing that run of
       speech
 
@@ -87,6 +101,21 @@ class AudioBufferProcessor(FrameProcessor):
 
       .. deprecated:: 1.8.0
           Use ``on_bot_turn_audio`` instead. Will be removed in 2.0.0.
+
+    Storage:
+
+    Given a ``storage``, such as
+    :class:`~pipecat.audio.recording.s3.S3RecordingStorage`, the processor
+    stores each recording while the call runs: from when recording starts
+    until it stops, including when the pipeline ends or is cancelled. Audio
+    is handed to the storage every ``buffer_size`` bytes, or every 30 seconds
+    when ``buffer_size`` is 0, which is also when ``on_audio_data`` and
+    ``on_track_audio_data`` fire. Uploads run in the background, so stopping
+    doesn't wait for them, and ``on_recording_stored`` fires once each
+    recording is stored. Cleanup waits up to the storage's
+    ``cleanup_timeout_secs`` (60 by default) for the last one, then aborts
+    it. If the storage fails, the recording is discarded and a non-fatal
+    error is pushed upstream.
 
     Audio handling:
 
@@ -105,6 +134,8 @@ class AudioBufferProcessor(FrameProcessor):
         buffer_size: int = 0,
         enable_turn_audio: bool = False,
         auto_start_recording: bool = False,
+        use_unmixed_audio_for_bot_track: bool = False,
+        storage: BaseRecordingStorage | None = None,
         **kwargs,
     ):
         """Initialize the audio buffer processor.
@@ -112,11 +143,16 @@ class AudioBufferProcessor(FrameProcessor):
         Args:
             sample_rate: Desired output sample rate. If None, uses source rate.
             num_channels: Number of channels (1 for mono, 2 for stereo). Defaults to 1.
-            buffer_size: Size of buffer before triggering events. 0 for no buffering.
+            buffer_size: Size of buffer before triggering events. 0 for no buffering,
+                or 30 seconds of audio when ``storage`` is set.
             enable_turn_audio: Whether turn audio event handlers should be triggered.
             auto_start_recording: Whether to start recording automatically when
                 the pipeline starts, without requiring a call to
                 :meth:`start_recording` or an ``AudioBufferStartRecordingFrame``.
+            use_unmixed_audio_for_bot_track: Use audio before the output mixer for
+                the separate bot track and bot turn audio when available. Merged
+                audio still includes the mixer. Defaults to False.
+            storage: Where to store each recording while the call runs.
             **kwargs: Additional arguments passed to parent class.
         """
         super().__init__(**kwargs)
@@ -127,9 +163,15 @@ class AudioBufferProcessor(FrameProcessor):
         self._buffer_size = buffer_size
         self._enable_turn_audio = enable_turn_audio
         self._auto_start_recording = auto_start_recording
+        self._use_unmixed_audio_for_bot_track = use_unmixed_audio_for_bot_track
+        self._storage = storage
+        if storage:
+            storage.add_event_handler("on_recording_stored", self._on_recording_stored)
+            storage.add_event_handler("on_recording_error", self._on_recording_error)
 
         self._user_audio_buffer = bytearray()
         self._bot_audio_buffer = bytearray()
+        self._unmixed_bot_audio_buffer = bytearray()
 
         self._user_speaking = False
         self._bot_speaking = False
@@ -146,6 +188,8 @@ class AudioBufferProcessor(FrameProcessor):
 
         self._input_resampler = create_stream_resampler()
         self._output_resampler = create_stream_resampler()
+        self._unmixed_output_resampler = create_stream_resampler()
+        self._last_output_resample_time: float | None = None
         self._last_user_buffer_update_time: float | None = None
         self._last_bot_buffer_update_time: float | None = None
 
@@ -157,6 +201,7 @@ class AudioBufferProcessor(FrameProcessor):
         self._register_event_handler("on_bot_turn_audio")
         self._register_event_handler("on_recording_started")
         self._register_event_handler("on_recording_stopped")
+        self._register_event_handler("on_recording_stored")
 
     def add_event_handler(self, event_name: str, handler):
         """Add an event handler for the specified event.
@@ -167,10 +212,9 @@ class AudioBufferProcessor(FrameProcessor):
         """
         replacement = _DEPRECATED_TURN_AUDIO_EVENTS.get(event_name)
         if replacement:
-            warnings.warn(
+            warn_deprecated(
                 f"`{event_name}` is deprecated since 1.8.0 and will be removed in 2.0.0. "
                 f"Use `{replacement}` instead.",
-                DeprecationWarning,
                 stacklevel=2,
             )
         super().add_event_handler(event_name, handler)
@@ -230,6 +274,12 @@ class AudioBufferProcessor(FrameProcessor):
         await super().setup(setup)
         self._sample_rate = self._init_sample_rate or setup.audio_out_sample_rate
         self._audio_buffer_size_1s = self._sample_rate * 2
+        if self._storage and self._buffer_size == 0:
+            # Without a buffer size, audio is emitted only when recording
+            # stops, so storage would receive the whole call at once.
+            self._buffer_size = self._audio_buffer_size_1s * _STORAGE_BUFFER_SECS
+        if self._storage:
+            await self._storage.setup(setup.task_manager)
 
     async def start_recording(self):
         """Start recording audio from both user and bot.
@@ -242,6 +292,11 @@ class AudioBufferProcessor(FrameProcessor):
             return
         self._recording = True
         self._reset_recording()
+        await self._input_resampler.reset()
+        await self._output_resampler.reset()
+        await self._unmixed_output_resampler.reset()
+        if self._storage:
+            await self._storage.start_recording(self._sample_rate, self._num_channels)
         await self._call_event_handler("on_recording_started")
 
     async def stop_recording(self):
@@ -250,13 +305,29 @@ class AudioBufferProcessor(FrameProcessor):
         Calls audio handlers with any remaining buffered audio before stopping,
         then triggers the ``on_recording_stopped`` event. Does nothing when
         recording is not active.
+
+        Stops at once, so bot audio still queued in the pipeline isn't recorded.
+        To stop after queued audio has played, push an
+        ``AudioBufferStopRecordingFrame`` instead.
         """
         if not self._recording:
             return
         await self._call_on_audio_data_handler()
         self._reset_recording(clear_turn_audio=False)
         self._recording = False
+        if self._storage:
+            await self._storage.stop_recording()
         await self._call_event_handler("on_recording_stopped")
+
+    async def cleanup(self):
+        """Stop recording, wait for recordings still being stored, and clean up.
+
+        Waits as long as the storage's ``cleanup_timeout_secs``.
+        """
+        await self.stop_recording()
+        if self._storage:
+            await self._storage.cleanup()
+        await super().cleanup()
 
     async def process_frame(self, frame: Frame, direction: FrameDirection):
         """Process incoming audio frames and manage audio buffers.
@@ -296,10 +367,22 @@ class AudioBufferProcessor(FrameProcessor):
             self._user_speaking = False
         elif isinstance(frame, BotStartedSpeakingFrame):
             self._bot_speaking = True
+            # No bot audio arrives between replies, so each reply starts the
+            # resampler clean instead of with the end of the previous one.
+            # With the unmixed bot track, _resample_output_audio already resets
+            # both resamplers together after a gap in output audio. Resetting
+            # one here would put the tracks out of step, and an output mixer
+            # keeps audio flowing between replies, where a reset cuts a hole.
+            if not self._use_unmixed_audio_for_bot_track:
+                await self._output_resampler.reset()
         elif isinstance(frame, BotStoppedSpeakingFrame):
             self._bot_speaking = False
+        elif isinstance(frame, UserMuteStoppedFrame):
+            # Likewise for user audio, which doesn't arrive while the user is muted.
+            await self._input_resampler.reset()
 
         resampled = None
+        unmixed = None
         if isinstance(frame, InputAudioRawFrame):
             resampled = await self._resample_input_audio(frame)
             # Ignoring in case we don't have audio
@@ -338,6 +421,15 @@ class AudioBufferProcessor(FrameProcessor):
                 self._user_audio_buffer.extend(resampled)
         elif isinstance(frame, OutputAudioRawFrame):
             resampled = await self._resample_output_audio(frame)
+            if self._use_unmixed_audio_for_bot_track:
+                unmixed = await self._unmixed_output_resampler.resample(
+                    mix_channels(
+                        frame.unmixed_audio if frame.unmixed_audio is not None else frame.audio,
+                        frame.num_channels,
+                    ),
+                    frame.sample_rate,
+                    self._sample_rate,
+                )
             # Ignoring in case we don't have audio
             if len(resampled) > 0:
                 now = time.monotonic()
@@ -361,6 +453,13 @@ class AudioBufferProcessor(FrameProcessor):
                     # silence already injected by the sync above).
                     self._last_user_buffer_update_time = time.monotonic()
                 # Add bot audio.
+                if unmixed is not None:
+                    # Reuse the mixed track's clock, including any silence added
+                    # by caller audio or a gap between output frames.
+                    self._sync_buffer_to_position(
+                        self._unmixed_bot_audio_buffer, len(self._bot_audio_buffer)
+                    )
+                    self._unmixed_bot_audio_buffer.extend(unmixed)
                 self._bot_audio_buffer.extend(resampled)
 
         if self._buffer_size > 0 and (
@@ -372,7 +471,7 @@ class AudioBufferProcessor(FrameProcessor):
 
         # Process turn recording with preprocessed data.
         if self._enable_turn_audio:
-            await self._process_turn_recording(frame, resampled)
+            await self._process_turn_recording(frame, unmixed if unmixed is not None else resampled)
 
     def _sync_buffer_to_position(self, buffer: bytearray, target_position: int):
         """Pad buffer with silence if it's behind the target position.
@@ -529,17 +628,33 @@ class AudioBufferProcessor(FrameProcessor):
 
         # Call original handler with merged audio
         merged_audio = self.merge_audio_buffers()
+        if self._storage:
+            await self._storage.write_audio(merged_audio)
         await self._call_event_handler(
             "on_audio_data", merged_audio, self._sample_rate, self._num_channels
         )
 
         # Call new handler with separate tracks
+        bot_audio = self._bot_audio_buffer
+        if self._use_unmixed_audio_for_bot_track:
+            self._sync_buffer_to_position(self._unmixed_bot_audio_buffer, len(bot_audio))
+            bot_audio = self._unmixed_bot_audio_buffer
         await self._call_event_handler(
             "on_track_audio_data",
             bytes(self._user_audio_buffer),
-            bytes(self._bot_audio_buffer),
+            bytes(bot_audio),
             self._sample_rate,
             self._num_channels,
+        )
+
+    async def _on_recording_stored(self, storage: BaseRecordingStorage, location: str):
+        await self._call_event_handler("on_recording_stored", location)
+
+    async def _on_recording_error(self, storage: BaseRecordingStorage, error: Exception):
+        # Only this recording is lost, so the processor stays usable whatever
+        # category the exception would get.
+        await self.push_error(
+            f"Recording storage failed: {error}", error, category=ErrorCategory.UNKNOWN
         )
 
     def _buffer_has_audio(self, buffer: bytearray) -> bool:
@@ -551,6 +666,7 @@ class AudioBufferProcessor(FrameProcessor):
         self._reset_all_audio_buffers(clear_turn_audio=clear_turn_audio)
         self._last_user_buffer_update_time = None
         self._last_bot_buffer_update_time = None
+        self._last_output_resample_time = None
 
     def _reset_all_audio_buffers(self, clear_turn_audio: bool = True):
         """Reset all audio buffers to empty state."""
@@ -562,6 +678,7 @@ class AudioBufferProcessor(FrameProcessor):
         """Clear user and bot buffers while preserving turn buffers and timestamps."""
         self._user_audio_buffer = bytearray()
         self._bot_audio_buffer = bytearray()
+        self._unmixed_bot_audio_buffer = bytearray()
         now = time.monotonic()
         self._last_user_buffer_update_time = now
         self._last_bot_buffer_update_time = now
@@ -587,13 +704,22 @@ class AudioBufferProcessor(FrameProcessor):
             self._sync_buffer_to_position(self._bot_audio_buffer, target_len)
 
     async def _resample_input_audio(self, frame: InputAudioRawFrame) -> bytes:
-        """Resample audio frame to the target sample rate."""
-        return await self._input_resampler.resample(
-            frame.audio, frame.sample_rate, self._sample_rate
-        )
+        """Mix the frame down to mono and resample it to the target sample rate."""
+        audio = mix_channels(frame.audio, frame.num_channels)
+        return await self._input_resampler.resample(audio, frame.sample_rate, self._sample_rate)
 
     async def _resample_output_audio(self, frame: OutputAudioRawFrame) -> bytes:
         """Resample audio frame to the target sample rate."""
-        return await self._output_resampler.resample(
-            frame.audio, frame.sample_rate, self._sample_rate
-        )
+        if self._use_unmixed_audio_for_bot_track:
+            # Both histories must reset on the same gap, or their output sample
+            # counts can diverge around the resampler's inactivity threshold.
+            now = time.monotonic()
+            if (
+                self._last_output_resample_time is None
+                or now - self._last_output_resample_time > 0.2
+            ):
+                await self._output_resampler.reset()
+                await self._unmixed_output_resampler.reset()
+            self._last_output_resample_time = now
+        audio = mix_channels(frame.audio, frame.num_channels)
+        return await self._output_resampler.resample(audio, frame.sample_rate, self._sample_rate)
